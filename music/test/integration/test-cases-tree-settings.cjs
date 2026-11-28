@@ -363,11 +363,11 @@ module.exports = {
         assert(await logs.isHidden(), "Logs should be hidden when Debug is off");
         await page.getByRole("button", { name: "Turn on", exact: true }).click();
         const off = page.getByRole("button", { name: "Turn off", exact: true });
-        const expire = page.getByRole("button", { name: "Expire", exact: true });
+        const expire = page.getByRole("button", { name: "Test oauth expiry", exact: true });
         const [toggleBox, logsBox, expireBox] = await Promise.all([off.boundingBox(), logs.boundingBox(), expire.boundingBox()]);
         assert(expireBox.y === logsBox.y && expireBox.x >= logsBox.x + logsBox.width &&
             expireBox.x + expireBox.width <= 320 && expireBox.height >= 44,
-            "Expire should fit to the right of Logs on a narrow phone");
+            "The OAuth test should fit to the right of Logs on a narrow phone");
         assert(logsBox.y === toggleBox.y && logsBox.x >= toggleBox.x + toggleBox.width && logsBox.height >= 44,
             "Logs should be a full-height button to the right of Turn off");
         await logs.click();
@@ -995,19 +995,19 @@ module.exports = {
     },
 
     /** Debug persists across reload and shows the version in the root breadcrumb. */
-    async "settings: debug toggle persists and shows Expire"(page) {
+    async "settings: debug toggle persists and shows Test oauth expiry"(page) {
         const rootName = page.locator("#breadcrumbs .app-root .row-name");
-        const expire = page.getByRole("button", { name: "Expire", exact: true });
+        const expire = page.getByRole("button", { name: "Test oauth expiry", exact: true });
         await openSettingsPage(page);
         const off = page.getByRole("button", { name: "Turn off", exact: true });
         if (await off.isVisible()) await off.click();
-        assert(await expire.isHidden(), "Expire should be hidden with debug off");
+        assert(await expire.isHidden(), "The OAuth test should be hidden with debug off");
         await closeSettingsPage(page);
         assert(await rootName.textContent() === "OnePlay", "The root should show the plain app name");
 
         await openSettingsPage(page);
         await page.getByRole("button", { name: "Turn on", exact: true }).click();
-        assert(await expire.isVisible(), "Expire should appear with debug on");
+        assert(await expire.isVisible(), "The OAuth test should appear with debug on");
         await closeSettingsPage(page);
         const version = await rootName.textContent();
         assert(version.startsWith("OnePlay") && version.length > "OnePlay".length, "Debug should show the build number");

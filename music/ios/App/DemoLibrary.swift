@@ -64,7 +64,7 @@ struct DemoMusicCatalog {
         }
         self.data = data
         self.recordings = recordings
-        self.credits = URL(string: base + "credits.txt")!
+        self.credits = URL(string: base + "LICENSE")!
     }
 }
 

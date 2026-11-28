@@ -67,7 +67,7 @@ export function parseDemoCatalog(value: unknown): DemoCatalog {
         }
         validated.push({path, bytes, blob});
     }
-    return {manifest: {schemaVersion, mediaCommit, tracks: validated}, folder, recordings, credits: base + 'credits.txt'};
+    return {manifest: {schemaVersion, mediaCommit, tracks: validated}, folder, recordings, credits: base + 'LICENSE'};
 }
 
 /** Load one complete manifest without browser credentials and revalidate any HTTP cache hit. */

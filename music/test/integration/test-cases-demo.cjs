@@ -83,7 +83,7 @@ module.exports = {
         assert.equal(await page.getByRole('button',{name:'Refresh now', exact:true}).count(), 0);
         assert.equal(await page.getByRole('heading',{name:'Debug', exact:true}).count(), 0);
         const credits = page.getByRole('link', {name:'credits', exact:true});
-        assert.equal(await credits.getAttribute('href'), raw + commit + '/credits.txt');
+        assert.equal(await credits.getAttribute('href'), raw + commit + '/LICENSE');
         await page.getByRole('button',{name:'Sign out of Demo', exact:true}).click();
         await explore(page).waitFor();
         const connect = page.getByRole('button', {name:/Connect to OneDrive/});
@@ -185,10 +185,10 @@ module.exports = {
             await explore(page).click();
             await page.getByRole('button', {name:'Settings, demo library'}).click();
             const link = page.getByRole('link', {name:'credits', exact:true});
-            assert.equal(await link.getAttribute('href'), raw + commit + '/credits.txt');
+            assert.equal(await link.getAttribute('href'), raw + commit + '/LICENSE');
             release();
             await page.waitForFunction(href => document.querySelector('.settings-demo-summary a')?.href === href,
-                raw + next + '/credits.txt');
+                raw + next + '/LICENSE');
             assert(await link.isVisible());
         } finally { release(); }
     },

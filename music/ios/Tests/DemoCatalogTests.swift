@@ -18,6 +18,8 @@ final class DemoCatalogTests: XCTestCase {
         XCTAssertEqual(recording.blob, blob)
         XCTAssertEqual(recording.url.absoluteString,
             "https://raw.githubusercontent.com/ljw1004/oneplay-test/" + commit + "/Music/" + encoded)
+        XCTAssertEqual(snapshot.credits.absoluteString,
+            "https://raw.githubusercontent.com/ljw1004/oneplay-test/" + commit + "/LICENSE")
     }
 
     func testPathDelimitersAndSuffixUseUTF8Bytes() throws {

@@ -78,7 +78,7 @@ export interface SettingsView {
     updateIndexSection(status: IndexStatus): void;
 }
 
-const DEBUG_ENABLED_NOTE = 'Expire makes OneDrive require a reconnect.';
+const DEBUG_ENABLED_NOTE = 'This test makes OneDrive require a reconnect.';
 
 const TIMER_OPTIONS: ReadonlyArray<{ value: TimerDuration; label: string }> = [
     { value: '15m', label: '15m' },
@@ -465,6 +465,7 @@ export function createSettings(container: HTMLElement): SettingsView {
 
             if (!initial.demo) {
                 const debug = section('Debug');
+                debug.classList.add('settings-debug');
                 let debugEnabled = initial.debugEnabled;
                 const debugButton = document.createElement('button');
                 debugButton.type = 'button';
@@ -490,7 +491,7 @@ export function createSettings(container: HTMLElement): SettingsView {
                 const expireButton = document.createElement('button');
                 expireButton.type = 'button';
                 expireButton.className = 'settings-pill';
-                expireButton.textContent = 'Expire';
+                expireButton.textContent = 'Test oauth expiry';
                 expireButton.addEventListener('click', () => runMaybeAsyncUiAction(initial.onDebugExpire, 'settings expire'));
                 /** Turning off Debug closes its panel before hiding the control that dismisses it. */
                 const renderDebugControls = (): void => {

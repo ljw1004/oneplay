@@ -119,6 +119,7 @@ body{background:var(--bg-header);height:100%;display:flex;flex-direction:column;
 .settings-pill.settings-pill-refresh.settings-pill-refresh-urgent:active::before{background:var(--accent-blue-active);}
 .settings-pill.settings-pill-refresh.settings-pill-refresh-urgent:disabled{color:var(--accent-blue-disabled-text);}
 .settings-debug-line{margin:0 0 8px;font-size:0.85rem;color:var(--text-secondary);max-width:28ch;line-height:1.3;}
+@media(max-width:360px){.settings-debug .settings-pill{padding-inline:12px;}}
 #log-panel{display:none;position:fixed;bottom:0;left:0;right:0;max-height:40vh;overflow-y:auto;-webkit-overflow-scrolling:touch;background:rgba(0,0,0,0.9);color:#0f0;font-family:"SF Mono","Menlo","Consolas",monospace;font-size:10px;line-height:1.3;padding:8px;z-index:9999;pointer-events:none;}
 #log-panel.visible{display:block;pointer-events:auto;-webkit-user-select:text;user-select:text;}
 /* In Settings the panel shares the available height so its toggle stays reachable. */

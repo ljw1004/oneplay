@@ -29,7 +29,7 @@ The Xcode target under `ios/` compiles the same TypeScript and serves the select
 
 Swift pairs an MSAL home account with its Graph drive ID. Startup reads that pairing locally, and the page can render the corresponding IndexedDB index before sync. Swift owns account verification, access-token renewal and network evidence. The page receives Graph responses through `native-library.ts`. Large bodies stay in a temporary file while the page acknowledges 256 KiB chunks. The batch indexer's content follow uses the transport that received the redirect.
 
-In the bundled app, tapping Expire in Settings > Debug simulates MSAL requiring interaction. The native account rejects silent acquisition until interactive reconnect verifies the same drive, or the app process ends. The simulation preserves Keychain credentials and cached library data.
+In the bundled app, tapping Test oauth expiry in Settings > Debug simulates MSAL requiring interaction. The native account rejects silent acquisition until interactive reconnect verifies the same drive, or the app process ends. The simulation preserves Keychain credentials and cached library data.
 
 Swift records auth and media-renewal diagnostics independently of the Debug switch. It atomically queues up to 200 sanitized events on the device, then signals the bundled page. The page pulls after its last rendered ID on a signal or foreground return. Each new page starts with an empty cursor and replays the retained window. Swift keeps the durable copy through delivery. The Logs button in Settings > Debug opens the panel, which exposes the last 200 Swift events separately from the 300 JS entries. Sign-out clears the native queue and the WebKit store.
 

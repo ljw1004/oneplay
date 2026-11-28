@@ -1264,7 +1264,7 @@ private final class HeldDemoCatalog: URLProtocol {
         try await waitForEvidence("evidence:signed-in")
         _ = try await page.evaluateJavaScript("document.querySelector('.app-root .row-icon-settings').click()")
         _ = try await page.evaluateJavaScript("""
-            [...document.querySelectorAll('#settings-container button')].find(button => button.textContent === 'Expire').click()
+            [...document.querySelectorAll('#settings-container button')].find(button => button.textContent === 'Test oauth expiry').click()
             """)
         try await waitForEvidence("evidence:signed-out", badge: "🔒")
         XCTAssertNil(account.currentShareProof)

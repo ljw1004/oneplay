@@ -85,7 +85,7 @@ The browser keeps Demo library state in a distinct IndexedDB database and localS
 - **src/select.ts** — Select mode state machine/orchestrator. Owns selection mode transitions and action-bar flow.
   - **src/select-dialogs.ts** — Select dialog/domain helpers. Resolves selected paths into playlist member refs and related select-dialog data transforms.
   - **src/modal.ts** — Shared modal primitives. Reusable modal/dropdown/input helpers consumed by select/settings UIs.
-- **src/settings.ts** — Settings builds controls on open and updates the OneDrive status in place. It shows Theme, timer duration, shared folders, OneDrive refresh and account actions, then Debug. Privacy and Support link to static pages outside the PWA scope. The bundled iOS shell opens only those two Settings destinations in the system browser.
+- **src/settings.ts** — Settings builds controls on open and updates the OneDrive status in place. It shows Theme, timer duration, shared folders, OneDrive refresh and account actions, then Debug. Settings and the provider chooser share the Privacy and Support links. The pages live outside the PWA scope and the bundled app opens them in the system browser.
 - **src/downloads.ts** — Background download engine for offline audio. Manages a queue of `driveId:itemId` keys, two concurrent download slots, quota enforcement, and evidence-based connectivity tracking.
 - **src/logger.ts** — Environment-agnostic `log`/`logError`/`logCatch`. Swappable impl.
 - **src/logger-web.ts** — Browser quad-write impl (console, window array, DOM panel, localStorage). Initialized by `src/index.ts` at startup.
@@ -480,6 +480,7 @@ pulls are suppressed in signed-out/not-online states.
   Try again uses document reload and the native bridge's existing retirement.
   Retrying a pending OAuth response can require a fresh sign-in after the
   one-use verifier was consumed.
+- A confirmed missing Music folder or a completed first index with zero audio files closes pull admission when there is no installed library. The opening dialog's OK action runs ordinary local sign-out and returns to the provider chooser. The pull finishes independently of the dialog so sign-out can drain it. A 403 keeps retry available because the response can also mean denied access.
 - An empty library offers retry when definitely offline. The browser can
   resume opening on an online event. An overlapping browser reconnect or
   native sign-in can queue a fresh pull when the old attempt settles. Browser

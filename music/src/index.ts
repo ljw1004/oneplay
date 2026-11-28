@@ -318,7 +318,13 @@ const sync = createIndexSync({
     showTree: (info, data, reindexing = false) => showTree(info, data.folder, reindexing),
     showOpening: startup.showOpening,
     showSignIn: startup.showSignIn,
-    showOpeningFailure: startup.showFailure,
+    showOpeningFailure: (offline, detail) => startup.showFailure(offline, false, detail),
+    showUnusableLibrary: issue => {
+        // Close pull admission before the dialog appears. OK can then drain
+        // this attempt while signing out without waiting on itself.
+        localBootstrapComplete = false;
+        startup.showUnusableLibrary(issue, signOutAndReturnToChooser);
+    },
     finishOpening: startup.showFailureIfUnresolved,
     showIndexProgress: startup.showIndexProgress,
     computeAndPushOfflineState: () => computeAndPushOfflineState(),
@@ -450,23 +456,73 @@ function showPlaybackTest(path?: readonly string[]): void {
 }
 
 /** Interactive native sign-in returns to the same page. Cached navigation survives reconnect. */
-async function signInAndRefreshLibrary(): Promise<void> {
-    if (!native) return browserAuth!.signIn();
+async function signInAndRefreshLibrary(fromSettings = false): Promise<void> {
     const button = statusEl().querySelector<HTMLButtonElement>('button.signin-btn');
     if (button) button.disabled = true;
     try {
+        if (!native) {
+            if (fromSettings) sessionStorage.setItem(CONNECT_ORIGIN, 'settings');
+            await browserAuth!.signIn();
+            return;
+        }
         await native.loadAccountState('signIn');
         await sync.requestPullFromOneDrive('settings-refresh');
         startup.showFailureIfUnresolved(localBootstrapComplete && auth.getEvidence() === 'evidence:not-online');
     } catch (error) {
+        if (!native) sessionStorage.removeItem(CONNECT_ORIGIN);
         const outcome = error instanceof Error ? error.message : String(error);
-        if (auth.getEvidence() === 'evidence:not-online') startup.showFailure(true);
+        const offline = isOffline();
+        if (offline) startup.showFailure(true);
         else startup.showSignIn();
-        if (outcome !== 'cancelled') showToastMessage(outcome === 'wrongAccount'
-            ? 'Reconnect with the OneDrive account used for this library.'
-            : 'OneDrive sign-in failed. Please try again.');
+        if (outcome !== 'cancelled') {
+            logCatch('OneDrive sign-in')(error);
+            showToastMessage(offline ? 'Connect to the internet, then try reconnecting to OneDrive.'
+                : outcome === 'wrongAccount' ? 'Reconnect with the OneDrive account used for this library.'
+                : fromSettings ? 'Couldn’t reconnect to OneDrive. Try again in Settings.'
+                : 'OneDrive sign-in failed. Please try again.');
+        }
     } finally {
         if (button) button.disabled = false;
+    }
+}
+
+/** Retire the active workspace through its ordinary local sign-out path. */
+async function signOutAndReturnToChooser(): Promise<void> {
+    if (native) {
+        await native.signOut(themePreference);
+        return;
+    }
+    const treeEl = document.getElementById('tree-container')!;
+    const footer = document.getElementById('footer')!;
+    const openingWasComplete = localBootstrapComplete;
+    treeEl.inert = footer.inert = true;
+    try {
+        if (isDemo()) {
+            playback?.pauseAndCheckpoint();
+            localStorage.removeItem(DEMO_SELECTION);
+            demoPage.abort();
+        } else await browserAuth!.signOut(async () => {
+            localBootstrapComplete = false;
+            playback?.stop();
+            personalLibraryClosed = true;
+            await sync.drainPullsAfterAdmissionCloses();
+            await favorites?.whenLocalWritesComplete();
+            await Promise.allSettled(personalLocalWrites);
+            await downloads?.clear();
+            await dbClear();
+            localStorage.removeItem('account_info');
+            localStorage.removeItem(DEMO_SELECTION);
+            clearM10State();
+        });
+        try { sessionStorage.setItem(SIGNOUT_FOCUS, '1'); } catch { /* focus is best-effort */ }
+        location.reload();
+    } catch (error) {
+        treeEl.inert = footer.inert = false;
+        if (!isDemo()) {
+            localBootstrapComplete = openingWasComplete;
+            personalLibraryClosed = false;
+        }
+        throw error;
     }
 }
 
@@ -714,7 +770,6 @@ function openSettingsPage(): void {
             creditsHref: demoCatalog?.credits,
             openNativeCredits: native ? () => { native.openDemoCredits().catch(logCatch('open demo credits')); } : undefined,
         } : undefined,
-        onOpenInfoPage: native ? file => { native.openInfoPage(file).catch(logCatch('open app information')); } : undefined,
         evidence: getLibraryEvidence(),
         timerDuration,
         debugEnabled,
@@ -726,41 +781,11 @@ function openSettingsPage(): void {
                 await Promise.resolve(hooks._testSettingsSignOut());
                 return;
             }
-            if (native) { await native.signOut(themePreference); return; }
-            const footer = document.getElementById('footer')!;
-            treeEl.inert = footer.inert = true;
-            try {
-                if (isDemo()) {
-                    playback?.pauseAndCheckpoint();
-                    localStorage.removeItem(DEMO_SELECTION);
-                    demoPage.abort();
-                } else await browserAuth!.signOut(async () => {
-                    localBootstrapComplete = false;
-                    playback?.stop();
-                    personalLibraryClosed = true;
-                    await sync.drainPullsAfterAdmissionCloses();
-                    await favorites?.whenLocalWritesComplete();
-                    await Promise.allSettled(personalLocalWrites);
-                    await downloads?.clear();
-                    await dbClear();
-                    localStorage.removeItem('account_info');
-                    localStorage.removeItem(DEMO_SELECTION);
-                    clearM10State();
-                });
-                try { sessionStorage.setItem(SIGNOUT_FOCUS, '1'); } catch { /* focus is best-effort */ }
-                location.reload();
-            } catch (error) {
-                treeEl.inert = footer.inert = false;
-                if (!isDemo()) {
-                    localBootstrapComplete = true;
-                    personalLibraryClosed = false;
-                }
-                throw error;
-            }
+            await signOutAndReturnToChooser();
         },
         onReconnect: () => {
             if (typeof hooks._testSettingsReconnect === 'function') return hooks._testSettingsReconnect();
-            return signInAndRefreshLibrary();
+            return signInAndRefreshLibrary(true);
         },
         onRefreshNow: () => {
             if (typeof hooks._testSettingsRefreshNow === 'function') return hooks._testSettingsRefreshNow();
@@ -1428,9 +1453,19 @@ async function startupInner(): Promise<void> {
     else window.addEventListener('load', registerSw);
 
 
+    // Both information links leave the bundled shell through its native browser allowlist.
+    if (native) document.addEventListener('click', event => {
+        const target = event.target;
+        const file = target instanceof Element ? target.closest<HTMLElement>('a[data-info-page]')?.dataset.infoPage : undefined;
+        if (!file) return;
+        event.preventDefault();
+        native.openInfoPage(file).catch(logCatch('open app information'));
+    });
+
     // Choose the profile before reading its view, playback or account-bound storage.
     if (native) await native.loadAccountState('state');
-    const connectingFromChooser = !native && sessionStorage.getItem(CONNECT_ORIGIN) === 'chooser';
+    const connectOrigin = native ? null : sessionStorage.getItem(CONNECT_ORIGIN);
+    const connectingFromChooser = connectOrigin === 'chooser';
     const focusChooser = native ? native.state.focusProviderChooser : sessionStorage.getItem(SIGNOUT_FOCUS) === '1';
     const callback = new URLSearchParams(location.search);
     if (connectingFromChooser && callback.has('code')) {
@@ -1556,6 +1591,9 @@ async function startupInner(): Promise<void> {
         showTree(savedInfo, cachedData.folder);
         sync.setCachedDataRef(cachedData);
         log(`showing cached: ${cachedData.count} tracks`);
+        if (connectOrigin === 'settings' && connectFailed) {
+            showToastMessage('Couldn’t reconnect to OneDrive. Try again in Settings.');
+        }
     }
     localBootstrapComplete = true;
     if (cachedData) {

@@ -26,27 +26,30 @@ module.exports = {
     async 'demo: Settings info links open separate live pages'(page) {
         await serveDemo(page);
         await page.goto(url);
-        await explore(page).click();
-        await page.getByRole('button', {name:'Settings, demo library'}).click();
-        const settings = page.locator('#settings-container');
-        assert.deepEqual(await settings.getByRole('heading').allTextContents(),
-            ['Theme', 'Duration of Timer mode', 'Demo library']);
-        const info = settings.getByRole('navigation', {name:'Help and privacy'});
+        await page.getByRole('heading', {name:'OnePlay Music', exact:true}).waitFor();
+        assert(await page.locator('.library-choice-onedrive svg').isVisible());
         for (const [label, path, heading] of [
-            ['Privacy policy', 'privacy.html', 'OnePlay Music Privacy Policy'],
-            ['Support', 'support.html', 'OnePlay Music Support'],
+            ['Privacy policy', 'privacy.html', 'OnePlay Music - Privacy Policy'],
+            ['Support', 'support.html', 'OnePlay Music - Support'],
         ]) {
             const [popup] = await Promise.all([
                 page.waitForEvent('popup'),
-                info.getByRole('link', {name:label, exact:true}).click(),
+                page.getByRole('navigation', {name:'Help and privacy'}).getByRole('link', {name:label, exact:true}).click(),
             ]);
             await popup.getByRole('heading', {name:heading, exact:true}).waitFor();
             assert.equal(popup.url(), 'https://unto.me/oneplay/' + path);
             assert.equal(await popup.evaluate(() => window.opener), null);
             assert.equal(page.url(), url);
-            assert(await settings.isVisible());
+            assert(await explore(page).isVisible());
             await popup.close();
         }
+        await explore(page).click();
+        await page.getByRole('button', {name:'Settings, demo library'}).click();
+        const settings = page.locator('#settings-container');
+        assert.deepEqual(await settings.getByRole('heading').allTextContents(),
+            ['Theme', 'Duration of Timer mode', 'Demo library']);
+        assert.deepEqual(await settings.getByRole('navigation', {name:'Help and privacy'}).getByRole('link').allTextContents(),
+            ['Privacy policy', 'Support']);
     },
 
     async 'demo: offline sign-out returns to the chooser and keeps pinned audio and position'(page) {
@@ -54,7 +57,7 @@ module.exports = {
         let graph = 0;
         await page.route('https://graph.microsoft.com/**', r => { graph++; return r.abort(); });
         await page.goto(url);
-        await page.getByRole('heading', {name:'OneDrive', exact:true}).waitFor();
+        await page.getByRole('heading', {name:'OnePlay Music', exact:true}).waitFor();
         assert(await page.getByText('cloud music player', {exact:true}).isVisible());
         await explore(page).focus();
         await page.keyboard.press('Enter');
@@ -317,10 +320,7 @@ module.exports = {
         const connect = page.locator('.library-choice-onedrive');
         const trailing = connect.locator('.library-choice-next');
         await connect.waitFor();
-        assert.equal(await connect.locator('img').evaluate(async image => {
-            await image.decode();
-            return image.naturalWidth;
-        }), 128);
+        assert(await connect.locator('svg.library-choice-icon').isVisible());
         const bounds = await chooser.boundingBox();
         const slot = await trailing.boundingBox();
         await connect.click();

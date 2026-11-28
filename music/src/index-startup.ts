@@ -1,6 +1,7 @@
 /** Opening status, optional document retry, and service-worker reload wiring. */
 import { log, logError, errorDetail } from './logger.js';
 import type { IndexProgress } from './indexer.js';
+import { showModal } from './modal.js';
 
 const OPENING = 'Opening your library…';
 const WAITING = 'Still opening your library…';
@@ -116,7 +117,7 @@ export function createIndexStartup(deps: IndexStartupDeps) {
     }
 
     /** Present a settled opening failure while retaining any focused retry action. */
-    function showFailure(offline = false, moveFocus = false): void {
+    function showFailure(offline = false, moveFocus = false, detail = OPENING_FAILED): void {
         if (treeInstalled || statusEl().querySelector('.library-chooser')) return;
         const status = statusEl();
         const message = status.querySelector<HTMLElement>('.startup-message') ?? document.createElement('p');
@@ -125,7 +126,7 @@ export function createIndexStartup(deps: IndexStartupDeps) {
         message.className = 'startup-message startup-error';
         message.toggleAttribute('data-offline', offline);
         message.setAttribute('role', 'status');
-        message.textContent = offline ? OFFLINE : OPENING_FAILED;
+        message.textContent = offline ? OFFLINE : detail;
         const hadFocus = moveFocus || document.activeElement === status;
         appendRetryButton(status);
         if (hadFocus) status.querySelector<HTMLElement>('.startup-retry')?.focus({ preventScroll: true });
@@ -168,14 +169,15 @@ export function createIndexStartup(deps: IndexStartupDeps) {
             const heading = document.createElement('header');
             heading.className = 'library-chooser-heading';
             const title = document.createElement('h1');
-            title.textContent = 'OneDrive';
+            title.textContent = 'OnePlay Music';
             const subtitle = document.createElement('p');
             subtitle.textContent = 'cloud music player';
             heading.append(title, subtitle);
             chooser.append(heading);
             const choices = [
-                {kind: 'onedrive', title: 'Connect to OneDrive', sub: 'Play music from your own collection',
-                    icon: '<img class="library-choice-logo" src="./assets/onedrive.png" width="28" height="28" alt="">', action: deps.onChooseOneDrive},
+                {kind: 'onedrive', title: 'Connect to OneDrive', sub: 'Play audio from your personal OneDrive Music folder',
+                    icon: '<svg class="library-choice-icon" viewBox="0 0 24 24" aria-hidden="true">'
+                        + '<path d="M7 19a5 5 0 1 1 .4-10A6 6 0 0 1 19 10a4.5 4.5 0 0 1-1.5 9Z"/></svg>', action: deps.onChooseOneDrive},
                 {kind: 'demo', title: 'Explore the demo library', sub: 'Try OnePlay without signing in',
                     icon: '<svg class="library-choice-icon" viewBox="0 0 24 24" aria-hidden="true">'
                         + '<path d="M7 7V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-2"/>'
@@ -198,7 +200,7 @@ export function createIndexStartup(deps: IndexStartupDeps) {
             const connecting = document.createElement('span');
             connecting.className = 'library-choice-connection-status';
             connecting.setAttribute('role', 'status');
-            chooser.append(note, connecting);
+            chooser.append(note, connecting, (document.getElementById('info-links') as HTMLTemplateElement).content.cloneNode(true));
             replaceStatusContent(chooser, chooser.querySelector('button')!);
         }
         if (status.hidden) {
@@ -212,6 +214,52 @@ export function createIndexStartup(deps: IndexStartupDeps) {
         stopOpeningWait();
         if (opening) startOpeningWait();
         if (focusConnect) chooser.querySelector<HTMLElement>('.library-choice-onedrive')?.focus({preventScroll: true});
+    }
+
+    /** This first scan has settled. Keep its dialog available until local sign-out can return to the chooser. */
+    function showUnusableLibrary(issue: 'missing' | 'empty', signOut: () => Promise<void>): void {
+        const status = statusEl();
+        stopOpeningWait();
+        status.querySelector('.startup-retry')?.remove();
+        status.inert = true;
+        const title = issue === 'missing' ? 'Music folder missing' : 'No music found';
+        showModal(title, modal => {
+            modal.classList.add('opening-library-error');
+            modal.setAttribute('role', 'alertdialog');
+            modal.setAttribute('aria-modal', 'true');
+            modal.setAttribute('aria-label', title);
+            modal.setAttribute('aria-describedby', 'opening-library-error-message');
+            const message = document.createElement('p');
+            message.id = 'opening-library-error-message';
+            message.textContent = issue === 'missing'
+                ? 'Set up your Music folder in personal OneDrive and add audio files there. Then connect again.'
+                : 'Add supported audio files to your OneDrive Music folder, then connect again.';
+            const error = document.createElement('div');
+            error.className = 'modal-error';
+            error.setAttribute('role', 'status');
+            error.hidden = true;
+            const actions = document.createElement('div');
+            actions.className = 'modal-actions';
+            const okay = document.createElement('button');
+            okay.type = 'button';
+            okay.className = 'modal-confirm';
+            okay.textContent = 'OK';
+            okay.addEventListener('click', async () => {
+                okay.disabled = true;
+                error.hidden = true;
+                try { await signOut(); }
+                catch (cause) {
+                    logError(`startup: could not clear OneDrive sign-in: ${errorDetail(cause)}`);
+                    error.textContent = 'Couldn’t return to sign-in. Try again.';
+                    error.hidden = false;
+                    okay.disabled = false;
+                    okay.focus({preventScroll: true});
+                }
+            });
+            actions.append(okay);
+            modal.append(message, error, actions);
+            okay.focus({preventScroll: true});
+        }, undefined, { dismissOnBackdrop: false });
     }
 
     /** A pending provider action occupies the chevron slot and keeps keyboard focus. */
@@ -260,7 +308,7 @@ export function createIndexStartup(deps: IndexStartupDeps) {
     function showFailureIfUnresolved(offline = false): void {
         const status = statusEl();
         const settled = offline ? '.startup-error[data-offline], .error-msg' : '.startup-error, .error-msg, .signin-btn';
-        if (treeInstalled || (!status.hidden && status.querySelector(settled))) return;
+        if (treeInstalled || status.inert || (!status.hidden && status.querySelector(settled))) return;
         showFailure(offline);
     }
 
@@ -304,6 +352,7 @@ export function createIndexStartup(deps: IndexStartupDeps) {
         isShowingOfflineRetry,
         showSignIn,
         showLibraryChoices,
+        showUnusableLibrary,
         setOneDriveConnecting,
         showSignInIfAwaitingRecovery,
         showIndexProgress,

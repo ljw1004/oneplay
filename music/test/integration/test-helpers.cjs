@@ -433,11 +433,11 @@ async function configureStartupScenario(page, options) {
             sessionStorage.removeItem("code_verifier");
             sessionStorage.startupFixtureConfigured = "1";
         }
-        if (opts.signedIn) {
+        if (opts.signedIn && !(opts.signInOnce && localStorage.getItem("access_token")?.startsWith("null: logged out"))) {
             localStorage.setItem("access_token", "startup-test-access-token");
             if (opts.noRefreshToken) localStorage.removeItem("refresh_token");
             else localStorage.setItem("refresh_token", "startup-test-refresh-token");
-        } else {
+        } else if (!opts.signedIn) {
             localStorage.setItem("access_token", "null: startup test signed-out");
             localStorage.setItem("refresh_token", "null: startup test signed-out");
         }
@@ -519,6 +519,7 @@ async function configureStartupScenario(page, options) {
                 if (url.includes("/v1.0/me/drive/special/music?")
                     && url.includes("$select=name,id,cTag,eTag,size,lastModifiedDateTime,folder")) {
                     window._testMusicRootRequestCache = new Request(input, init).cache;
+                    if (opts.musicStatus) return Promise.resolve(new Response(null, {status: opts.musicStatus}));
                     if (opts.musicRequiresAuth) return Promise.resolve(new Response(null, {status: 401}));
                     if (opts.holdMusicProbe && !window._testFailMusicProbe) return new Promise(resolve => {
                         window._testFailMusicProbe = () => resolve(new Response(null, {status: 503}));
@@ -555,7 +556,9 @@ async function configureStartupScenario(page, options) {
                             responses: requests.map(({id, method}) => {
                                 if (method === "PUT") return {id, status: 200};
                                 if (id.startsWith("cache-")) return {id, status: 404};
-                                return {id, status: 200, body: {value: [{id: "track", name: "Fixture.mp3", size: 12345, file: {}}]}};
+                                return {id, status: 200, body: {value: [
+                                    {id: "track", name: opts.emptyMusic ? "Notes.txt" : "Fixture.mp3", size: 12345, file: {}},
+                                ]}};
                             }),
                         }));
                     }

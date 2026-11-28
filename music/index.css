@@ -142,6 +142,8 @@ body{background:var(--bg-header);height:100%;display:flex;flex-direction:column;
 .library-chooser .library-choice:focus-visible{outline:2px solid var(--text-primary);outline-offset:3px;}
 .library-chooser .library-choice:active{background:var(--border-subtle);}
 .library-choice-icon{width:25px;height:25px;justify-self:center;fill:none;stroke:currentColor;stroke-width:2;stroke-linejoin:round;}
+.library-choice-onedrive .library-choice-icon{color:var(--accent-ms-blue);}
+.library-chooser .settings-info-links{justify-content:center;font-size:.92rem;}
 .library-choice strong{display:block;font-size:1rem;}
 .library-choice strong + span,.library-choice-status{display:block;color:var(--text-secondary);font-size:.92rem;margin-top:4px;}
 .library-choice-next{position:relative;display:grid;place-items:center;color:var(--text-secondary);}
@@ -302,6 +304,8 @@ body.select-mode #action-bar{display:flex;}
 .modal-actions button{appearance:none;border:none;padding:8px 20px;border-radius:8px;font-size:15px;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;}
 .modal-actions .modal-cancel{background:var(--bg-control);color:var(--text-modal-cancel);}
 .modal-actions .modal-confirm{background:var(--accent-blue);color:#fff;}
+.opening-library-error .modal-confirm{min-height:44px;background:var(--accent-ms-blue);}
+[data-theme="dark"] .opening-library-error .modal-confirm{color:#18191c;}
 .modal-actions .modal-danger{background:var(--color-danger);color:#fff;}
 .modal-actions .modal-button-spinner{width:16px;height:16px;margin-left:0;}
 .modal-actions .modal-button-spinner circle{stroke:currentColor;}

@@ -20,7 +20,6 @@ const APP_SHELL = [
     './assets/favicon.png',
     './assets/appicon.png',
     './assets/bigicon.png',
-    './assets/onedrive.png',
     './dist/index.js',
     './dist/auth.js',
     './dist/native-library.js',

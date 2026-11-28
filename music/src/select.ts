@@ -429,7 +429,7 @@ export function createSelect(
             input.addEventListener('input', syncConfirmEnabled);
             syncConfirmEnabled();
             focusTextInput(input);
-        }, undefined, true);
+        }, undefined, { topBiased: true });
     };
 
     /** Confirms removal of top-level favorites or selected members of one playlist. */
@@ -570,7 +570,7 @@ export function createSelect(
             input.addEventListener('input', syncConfirmEnabled);
             syncConfirmEnabled();
             focusTextInput(input, true);
-        }, undefined, true);
+        }, undefined, { topBiased: true });
     };
 
     // -- Offline modal --------------------------------------------------------

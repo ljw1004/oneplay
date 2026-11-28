@@ -111,6 +111,41 @@ private final class HeldDemoCatalog: URLProtocol {
     private let drive = Data(#"{"id":"library"}"#.utf8)
     private let batch = "https://graph.microsoft.com/v1.0/$batch"
 
+    func testMissingMusicFolderSignsOutToChooserOnOkay() async throws {
+        let defaults = UserDefaults.standard, selection = "DemoLibrarySelected"
+        let previous = defaults.object(forKey: selection)
+        defaults.removeObject(forKey: selection)
+        defer { defaults.set(previous, forKey: selection) }
+        let identity = TestIdentity()
+        let account = try NativeAccount(recordFile: record, identity: identity) { [self] request in
+            if request.url?.path == "/v1.0/me/drive" { return try response(request, data: drive) }
+            return try response(request, status: 404, data: Data())
+        }
+        let controller = LibraryController(account: account, store: .nonPersistent())
+        controller.loadViewIfNeeded()
+        defer { controller.detachPage() }
+        let page = try await readyPage(in: controller)
+        let shown = try await page.callAsyncJavaScript("""
+            document.querySelector('.library-choice-onedrive').click();
+            const deadline = performance.now() + 5000;
+            while (!document.querySelector('.opening-library-error') && performance.now() < deadline) {
+                await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            return document.querySelector('[role=alertdialog]')?.getAttribute('aria-label') ?? document.body.innerText;
+            """, arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(shown as? String, "Music folder missing")
+        XCTAssertEqual(account.snapshot["driveID"] as? String, "library")
+        let screen = XCTAttachment(image: try await page.takeSnapshot(configuration: nil))
+        screen.name = "Missing Music folder"; screen.lifetime = .keepAlways
+        add(screen)
+        _ = try await page.evaluateJavaScript("document.querySelector('.opening-library-error button').click()")
+        let chooser = try await readyPage(in: controller, excluding: page)
+        let focused = try await chooser.evaluateJavaScript("document.activeElement.matches('.library-choice-onedrive')")
+        XCTAssertEqual(focused as? Bool, true)
+        XCTAssertTrue(account.snapshot["driveID"] is NSNull)
+        XCTAssertEqual(identity.removed, 1)
+    }
+
     func testChooserOpensLibraryBeforeMicrosoftSignInReturns() async throws {
         let defaults = UserDefaults.standard, selection = "DemoLibrarySelected"
         let previous = defaults.object(forKey: selection)

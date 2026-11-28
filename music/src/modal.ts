@@ -34,7 +34,7 @@ export function configureNameTextInput(input: HTMLInputElement): void {
 }
 
 /**
- * Shows a modal dialog. Backdrop click calls close().
+ * Shows a modal dialog. Backdrop click normally calls close().
  * close() removes the DOM and optionally calls onClose callback.
  *
  * INVARIANT: buildBody runs only after the modal is mounted in the DOM.
@@ -43,7 +43,7 @@ export function showModal(
     title: string,
     buildBody: (modal: HTMLElement, close: () => void) => void,
     onClose?: () => void,
-    topBiased = false,
+    { topBiased = false, dismissOnBackdrop = true } = {},
 ): void {
     const existing = document.querySelector('.modal-backdrop');
     if (existing) existing.remove();
@@ -68,7 +68,7 @@ export function showModal(
     buildBody(modal, close);
 
     backdrop.addEventListener('click', (e) => {
-        if (e.target === backdrop) close();
+        if (dismissOnBackdrop && e.target === backdrop) close();
     });
 }
 

@@ -65,7 +65,8 @@ export interface IndexSyncDeps {
     readonly showTree: (info: AccountInfo, data: MusicData, reindexing?: boolean) => void;
     readonly showOpening: () => void;
     readonly showSignIn: () => void;
-    readonly showOpeningFailure: (offline: boolean) => void;
+    readonly showOpeningFailure: (offline: boolean, detail?: string) => void;
+    readonly showUnusableLibrary: (issue: 'missing' | 'empty') => void;
     readonly finishOpening: (offline: boolean) => void;
     readonly showIndexProgress: (progress: IndexProgress) => void;
     readonly computeAndPushOfflineState: () => void;
@@ -351,12 +352,12 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         browserPrimaryRequiresSignIn || deps.auth.getEvidence() === 'evidence:signed-out' || browserAuth?.isSignedIn() === false;
 
     /** A failed primary probe or build can establish that sign-in is the recovery. */
-    const showPrimaryOpeningFailure = (needsSignIn = false): void => {
+    const showPrimaryOpeningFailure = (needsSignIn = false, detail?: string): void => {
         if (deps.hasInstalledTree()) return;
         if (browserAuth && needsSignIn) browserPrimaryRequiresSignIn = true;
         const offline = reconcileEvidenceAndCheckOffline();
         if (!offline && (needsSignIn || requiresSignIn())) deps.showSignIn();
-        else deps.showOpeningFailure(offline);
+        else deps.showOpeningFailure(offline, detail);
     };
 
     const fetchFreshAccountInfoOrHandleAuthFailures = async (wasInitialStartup: boolean, signal: AbortSignal): Promise<AccountInfo | undefined> => {
@@ -423,7 +424,15 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         const musicR = await deps.oneDrive.probeMusicFolder(signal);
         if (!musicR.ok) {
             logError(`music folder fetch failed: ${musicR.status}`);
-            showPrimaryOpeningFailure(musicR.status === 401);
+            if (!signal.aborted && deps.canPull() && !deps.hasInstalledTree() && musicR.status === 404) {
+                deps.showUnusableLibrary('missing');
+            } else {
+                // Graph can report either a missing folder or denied access as 403.
+                const detail = musicR.status === 403
+                    ? 'OnePlay couldn’t access the Music folder. Make sure the folder exists and opens in your personal OneDrive, then try again.'
+                    : undefined;
+                showPrimaryOpeningFailure(musicR.status === 401, detail);
+            }
             return undefined;
         }
         return readGraphJson(musicR, 'music folder');
@@ -470,6 +479,10 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
                 signal,
             );
             if (signal.aborted || !deps.canPull()) return;
+            if (!deps.hasInstalledTree() && data.count === 0) {
+                deps.showUnusableLibrary('empty');
+                return;
+            }
             // Only publish membership that can survive an offline reopen.
             await dbPut(indexKey(freshInfo.driveId), data);
             if (!deps.canPull()) return;

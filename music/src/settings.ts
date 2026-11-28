@@ -41,7 +41,6 @@ interface OpenOptions {
         readonly creditsHref?: string;
         readonly openNativeCredits?: () => void;
     };
-    readonly onOpenInfoPage?: (file: string) => void;
     readonly evidence: EvidenceState;
     readonly timerDuration: TimerDuration;
     readonly debugEnabled: boolean;
@@ -358,7 +357,7 @@ export function createSettings(container: HTMLElement): SettingsView {
                             });
                             input.focus();
                             input.select();
-                        }, undefined, true);
+                        }, undefined, { topBiased: true });
                     });
 
                     const removeBtn = document.createElement('button');
@@ -430,7 +429,7 @@ export function createSettings(container: HTMLElement): SettingsView {
                             await initial.onAddShare(input.value, signal);
                         });
                         input.focus();
-                    }, undefined, true);
+                    }, undefined, { topBiased: true });
                 });
                 shareList.appendChild(addShareBtn);
                 shared.appendChild(shareList);
@@ -520,24 +519,7 @@ export function createSettings(container: HTMLElement): SettingsView {
                 }
             }
 
-            // These pages sit outside the installed web app's navigation scope.
-            const infoLinks = document.createElement('nav');
-            infoLinks.className = 'settings-info-links';
-            infoLinks.setAttribute('aria-label', 'Help and privacy');
-            for (const [label, file] of [['Privacy policy', 'privacy.html'], ['Support', 'support.html']]) {
-                const link = document.createElement('a');
-                link.href = `https://unto.me/oneplay/${file}`;
-                link.target = '_blank';
-                link.rel = 'noopener noreferrer';
-                link.textContent = label;
-                const openInfoPage = initial.onOpenInfoPage;
-                if (openInfoPage) link.addEventListener('click', event => {
-                    event.preventDefault();
-                    openInfoPage(file);
-                });
-                infoLinks.appendChild(link);
-            }
-            body.appendChild(infoLinks);
+            body.append((document.getElementById('info-links') as HTMLTemplateElement).content.cloneNode(true));
 
             root.append(header, body);
             container.replaceChildren(root);

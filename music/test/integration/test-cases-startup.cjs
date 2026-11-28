@@ -134,6 +134,54 @@ async function holdTokenBody(page) {
 }
 
 module.exports = {
+    async "startup: unusable Music folder returns to the provider chooser"(page) {
+        for (const [options, title] of [
+            [{musicStatus: 404}, "Music folder missing"],
+            [{emptyMusic: true, completeFirstIndex: true}, "No music found"],
+        ]) {
+            const fixture = await page.context().browser().newPage({viewport:{width:390,height:844}});
+            try {
+                await configureStartupScenario(fixture, {signedIn:true, signInOnce:true, mockGraph:true, ...options});
+                await fixture.goto(URL);
+                const dialog = fixture.getByRole("alertdialog", {name:title});
+                const okay = dialog.getByRole("button", {name:"OK", exact:true});
+                await okay.waitFor({timeout:5000});
+                assert(await okay.evaluate(el => document.activeElement === el), "OK should own focus");
+                await fixture.locator(".modal-backdrop").click({position:{x:5,y:5}});
+                assert(await dialog.isVisible(), "The only recovery action must stay available");
+                await fixture.evaluate(() => window.dispatchEvent(new Event("online")));
+                await okay.click();
+                const connect = fixture.getByRole("button", {name:/Connect to OneDrive/});
+                await connect.waitFor();
+                assert(await connect.evaluate(el => document.activeElement === el), "Focus should return to Connect");
+                assert(await fixture.getByRole("button", {name:/Explore the demo library/}).isVisible());
+                assert(await fixture.evaluate(() => !localStorage.getItem("account_info")), "Sign-out must clear the pairing");
+            } finally {
+                await fixture.context().close();
+            }
+        }
+    },
+
+    async "startup: failed OneDrive reconnect keeps the cached library and explains retry"(page) {
+        await seedCachedShare(page);
+        await page.evaluate(() => {
+            sessionStorage.setItem("oneplay_connect_origin", "settings");
+            localStorage.setItem("access_token", "null: expired");
+            localStorage.setItem("refresh_token", "null: expired");
+        });
+        await page.goto(URL + "?error=server_error");
+        await page.getByText("Couldn’t reconnect to OneDrive. Try again in Settings.").waitFor({timeout:5000});
+        await assertRestoredShare(page);
+        assert(await page.evaluate(() => !sessionStorage.getItem("oneplay_connect_origin")), "Callback origin should be consumed");
+    },
+
+    async "startup: a forbidden Music probe explains access without signing out"(page) {
+        await configureStartupScenario(page, {signedIn:true, mockGraph:true, musicStatus:403});
+        await page.goto(URL);
+        await assertStartupFailure(page, "OnePlay couldn’t access the Music folder.");
+        assert(await page.getByRole("alertdialog").count() === 0, "A denied probe does not confirm a missing folder");
+    },
+
     /** Offline audio admission can use the local inventory while favorites have never loaded. */
     async 'startup: offline Resume uses cached audio independent of favorites' (page) {
         await page.route(URL + 'seed-resume', r => r.fulfill({contentType:'text/html', body:'<title>Seed</title>'}));
@@ -659,7 +707,7 @@ module.exports = {
                     async ensureFavorites() {}, async ensureShares() {},
                     showSignIn() { status.showSignIn(); signInShown.resolve(); },
                     showOpening: status.showOpening,
-                    showOpeningFailure: status.showFailure,
+                    showOpeningFailure: offline => status.showFailure(offline),
                     finishOpening: status.showFailureIfUnresolved,
                     computeAndPushOfflineState() {},
                 });

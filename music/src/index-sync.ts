@@ -36,7 +36,7 @@ import type {
 } from './settings.js';
 import type { Shares, ShareRecordPersisted } from './shares.js';
 
-type PullSource = 'startup' | 'periodic' | 'online' | 'settings-refresh';
+type PullSource = 'startup' | 'periodic' | 'online' | 'settings-refresh' | 'share-added';
 type SearchReason = 'share-roots';
 
 interface ShareProbeResult {
@@ -98,6 +98,13 @@ export interface IndexSyncController {
 const indexShareKey = (shareId: string): string => `index-share:${shareId}`;
 const indexKey = (driveId: string): string => `index:${driveId}`;
 const PULL_INTERVAL_MS = 5 * 60 * 1000;
+const INDEX_TIMEOUT_RETRY_MS = 10_000;
+
+/** A completed rebuild can report the batch deadline or an HTTP gateway timeout. */
+function isIndexBuildTimeout(error: unknown): boolean {
+    return (error instanceof Error && error.name === 'TimeoutError')
+        || (error instanceof ProviderHttpError && error.status === 504);
+}
 
 function shareDeniedReasonText(reason: string | undefined): string | undefined {
     if (!reason) return undefined;
@@ -197,6 +204,11 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
     let pullTimer: ReturnType<typeof setTimeout> | undefined;
     let pullInFlightPromise: Promise<void> | undefined;
     let openingRecoveryPending: PullSource | undefined;
+    // Two completed timeout attempts park a cached rebuild for that source.
+    const indexTimeouts = new Map<string, 1 | 2>();
+    let retryIndexSoon = false;
+    let retryPausedIndexesInFlight = false;
+    let indexRecoveryPending: PullSource | undefined;
     // The account probe or primary index can reject saved credentials.
     // Browser sign-in replaces the document. Later transport evidence
     // cannot reopen admission for that rejected session.
@@ -209,6 +221,17 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
     const getSelect = (): Select | undefined => deps.getSelect();
     const getSettings = (): SettingsView | undefined => deps.getSettings();
     const getShares = (): Shares | undefined => deps.getShares();
+
+    /** Schedule one short retry per timeout sequence. Only a verified current index clears a pause. */
+    const recordIndexRefreshFailure = (key: string, buildTimedOut: boolean): void => {
+        const previous = indexTimeouts.get(key);
+        if (buildTimedOut) {
+            indexTimeouts.set(key, previous === undefined ? 1 : 2);
+            if (previous === undefined) retryIndexSoon = true;
+            return;
+        }
+        if (previous === 1) indexTimeouts.delete(key);
+    };
 
     const setLatestIndexFailureIntoRuntimeStateAndPushUi = (failure: SettingsIndexFailure | undefined): void => {
         latestIndexFailure = failure;
@@ -443,14 +466,17 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         musicDriveItem: MusicDriveItem,
         cachedData: MusicData | undefined,
         signal: AbortSignal,
+        retryPausedIndexes: boolean,
     ): Promise<void> => {
         if (isCurrentIndex(cachedData, musicDriveItem)) {
+            indexTimeouts.delete(freshInfo.driveId);
             log('cache is current, no re-index needed');
             log(`index end: primary status=up-to-date driveId=${freshInfo.driveId}`);
             writeIndexLastUpdatedNow();
             currentFolders.set(freshInfo.driveId, cachedData.folder);
             return;
         }
+        if (cachedData && !retryPausedIndexes && indexTimeouts.get(freshInfo.driveId) === 2) return;
 
         const tree = getTree();
         const isReindex = cachedData !== undefined;
@@ -465,7 +491,7 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         const indexStartedAt = Date.now();
         log(`index start: primary mode=${isReindex ? 'reindex' : 'first-time'} driveId=${freshInfo.driveId}`);
 
-        let data: MusicData;
+        let data: MusicData | undefined;
         try {
             data = await deps.oneDrive.buildAndCacheIndex(
                 musicDriveItem,
@@ -499,10 +525,14 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
             // Restoring the previous root before projecting the warning keeps
             // the warning redraw from retrying the rejected render.
             if (isReindex && cachedData) deps.showTree(freshInfo, cachedData, false);
+            const timedOut = data === undefined && isReindex && isIndexBuildTimeout(e);
+            recordIndexRefreshFailure(freshInfo.driveId, timedOut);
+            if (timedOut) return;
             setLatestIndexFailureFromErrorAndPushUi('OneDrive', e);
             if (!isReindex) showPrimaryOpeningFailure(e instanceof ProviderHttpError && e.status === 401);
             return;
         }
+        indexTimeouts.delete(freshInfo.driveId);
         currentFolders.set(freshInfo.driveId, data.folder);
         cachedDataRef = data;
         latestIndexProgress = undefined;
@@ -565,7 +595,9 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         return new Map(results.map((r) => [r.share.shareId, r]));
     };
 
-    const refreshShareIndexesSequentially = async (probes: Map<string, ShareProbeResult>): Promise<void> => {
+    const refreshShareIndexesSequentially = async (
+        probes: Map<string, ShareProbeResult>, retryPausedIndexes: boolean,
+    ): Promise<void> => {
         const shares = getShares();
         if (!shares || !getTree()) return;
         for (const share of shares.getAll()) {
@@ -584,12 +616,14 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
 
             const cached = shareCachedDataByShareId.get(share.shareId);
             if (isCurrentIndex(cached, driveItem)) {
+                indexTimeouts.delete(share.id);
                 currentFolders.set(share.rootKey, cached.folder);
                 log(`index end: share status=up-to-date share=${share.name}`);
                 shareReindexingByShareId.set(share.shareId, false);
                 shareIndexProgressByShareId.set(share.shareId, undefined);
                 continue;
             }
+            if (cached && !retryPausedIndexes && indexTimeouts.get(share.id) === 2) continue;
 
             shareReindexingByShareId.set(share.shareId, true);
             shareIndexProgressByShareId.set(share.shareId, undefined);
@@ -599,6 +633,7 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
             const buildStartedAt = Date.now();
             log(`index start: share share=${share.name}`);
             const cancel = new AbortController();
+            let built = false;
             const done = (async () => {
                 const data = await deps.oneDrive.buildAndCacheIndex(
                     driveItem,
@@ -610,10 +645,12 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
                     share.shareId,
                     cancel.signal,
                 );
+                built = true;
                 if (!stillConnected(share)) return;
                 await dbPut(indexShareKey(share.shareId), data);
                 if (!stillConnected(share)) return;
                 shareCachedDataByShareId.set(share.shareId, data);
+                indexTimeouts.delete(share.id);
                 currentFolders.set(share.rootKey, data.folder);
                 const buildDurationMs = Date.now() - buildStartedAt;
                 log(`index end: share status=ok share=${share.name} tracks=${data.count} durationMs=${buildDurationMs}`);
@@ -632,7 +669,9 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
                     + `${errorDetail(e)}`
                     + (fallbackStack ? `\n${fallbackStack}` : ''),
                 );
-                setLatestIndexFailureFromErrorAndPushUi(share.name, e);
+                const timedOut = !built && cached !== undefined && isIndexBuildTimeout(e);
+                recordIndexRefreshFailure(share.id, timedOut);
+                if (!timedOut) setLatestIndexFailureFromErrorAndPushUi(share.name, e);
             } finally {
                 shareBuild = undefined;
                 if (stillConnected(share)) {
@@ -649,6 +688,7 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         savedInfo: AccountInfo | undefined,
         cachedData: MusicData | undefined,
         signal: AbortSignal,
+        retryPausedIndexes: boolean,
     ): Promise<void> => {
         const wasInitialStartup = isInitialStartup;
         isInitialStartup = false;
@@ -680,6 +720,13 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         });
         const sharesChecked = await getShares()?.pullFromOneDrive(signal);
         if (!deps.canPull()) { await favoritesRead; return; }
+        if (indexTimeouts.size) {
+            // Remote share edits can replace a connection without calling onShareRemoved.
+            const connections = new Set(getShares()?.getAll().map(share => share.id));
+            for (const key of indexTimeouts.keys()) {
+                if (key !== freshInfo.driveId && !connections.has(key)) indexTimeouts.delete(key);
+            }
+        }
         await loadShareIndexesFromCacheIntoState();
         syncShareRootsIntoTreeAndPlayback();
         browserAuth?.transition('evidence:signed-in');
@@ -698,11 +745,11 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         if (!deps.canPull()) { await favoritesRead; return; }
         if (musicDriveItem) {
             log(`music folder: ${musicDriveItem.name}, size=${musicDriveItem.size}`);
-            await refreshIndexIfNeeded(freshInfo, musicDriveItem, cacheForThisAccount, signal);
+            await refreshIndexIfNeeded(freshInfo, musicDriveItem, cacheForThisAccount, signal, retryPausedIndexes);
         }
         getTree()?.setSyncing(false);
         // Primary and share access are independent; a failed Music probe cannot cancel a healthy share refresh.
-        if (deps.canPull()) await refreshShareIndexesSequentially(shareProbes);
+        if (deps.canPull()) await refreshShareIndexesSequentially(shareProbes, retryPausedIndexes);
         syncShareRootsIntoTreeAndPlayback();
         const favoritesChecked = await favoritesRead;
         const tree = getTree();
@@ -715,12 +762,13 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         savedInfo: AccountInfo | undefined,
         cachedData: MusicData | undefined,
         signal: AbortSignal,
+        retryPausedIndexes: boolean,
     ): Promise<void> => {
         getTree()?.setSyncing(true);
         latestIndexProgress = undefined;
         updateSettingsIndexSection();
         try {
-            await pullMusicFolderFromOneDriveInner(savedInfo, cachedData, signal);
+            await pullMusicFolderFromOneDriveInner(savedInfo, cachedData, signal, retryPausedIndexes);
         } finally {
             if (deps.hasInstalledTree()) getTree()?.setSyncing(false);
             latestIndexProgress = undefined;
@@ -747,10 +795,8 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
     const requestPullFromOneDrive = async (source: PullSource): Promise<void> => {
         if (!deps.canPull()) return;
         log(`pull: requested (${source})`);
-        if (source === 'settings-refresh') {
-            clearTimeout(pullTimer);
-            pullTimer = undefined;
-        }
+        if (source === 'settings-refresh' || source === 'share-added') cancelScheduledPull();
+        const retryPausedIndexes = source === 'settings-refresh' || source === 'online';
         // Connectivity can update the visible action immediately, even while
         // the rejected attempt still waits for an unrelated response.
         if (browserAuth && !deps.hasInstalledTree() && requiresSignIn()) {
@@ -762,6 +808,10 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
             // signs in. An empty library then needs a fresh pull.
             if (!deps.hasInstalledTree() && ((browserAuth && source === 'online')
                 || (native && source === 'settings-refresh'))) openingRecoveryPending = source;
+            if (retryPausedIndexes && !retryPausedIndexesInFlight && indexRecoveryPending !== 'settings-refresh'
+                && [...indexTimeouts.values()].includes(2)) {
+                indexRecoveryPending = source;
+            }
             log(`pull: coalesced (${source})`);
             return pullInFlightPromise;
         }
@@ -777,19 +827,26 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         setSettingsCheckingForUpdatesInFlight(true);
         const controller = new AbortController();
         pullController = controller;
+        retryPausedIndexesInFlight = retryPausedIndexes;
+        retryIndexSoon = false;
         pullInFlightPromise = (async () => {
             log(`pull: start (${source})`);
             try {
-                await pullMusicFolderFromOneDrive(savedInfoRef, cachedDataRef, controller.signal);
+                await pullMusicFolderFromOneDrive(savedInfoRef, cachedDataRef, controller.signal, retryPausedIndexes);
             } catch (e) {
                 if (!controller.signal.aborted) logError(`pull failed (${source}): ${errorDetail(e)}`);
             } finally {
                 const opening = deps.canPull() && !deps.hasInstalledTree();
                 const offline = opening && reconcileEvidenceAndCheckOffline();
-                const recovery = opening && !offline
+                const openingRecovery = opening && !offline
                     && (openingRecoveryPending === 'settings-refresh' || !requiresSignIn())
                     ? openingRecoveryPending : undefined;
                 openingRecoveryPending = undefined;
+                const evidence = deps.auth.getEvidence();
+                const recovered = evidence !== 'evidence:not-online' && evidence !== 'evidence:signed-out';
+                const recovery = openingRecovery
+                    ?? (indexRecoveryPending === 'settings-refresh' || recovered ? indexRecoveryPending : undefined);
+                indexRecoveryPending = undefined;
                 if (opening && !recovery) {
                     if (!offline && requiresSignIn()) deps.showSignIn();
                     else deps.finishOpening(offline);
@@ -799,9 +856,10 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
                 setSettingsCheckingForUpdatesInFlight(false);
                 pullInFlightPromise = undefined;
                 pullController = undefined;
+                retryPausedIndexesInFlight = false;
                 updateSettingsIndexSection();
                 if (recovery) await requestPullFromOneDrive(recovery);
-                else scheduleNextPull();
+                else scheduleNextPull(retryIndexSoon ? INDEX_TIMEOUT_RETRY_MS : PULL_INTERVAL_MS);
             }
         })();
         updateSettingsIndexSection();
@@ -816,6 +874,7 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
 
     const onShareRemoved = async (record: ShareRecordPersisted): Promise<void> => {
         currentFolders.delete(record.rootKey);
+        indexTimeouts.delete(record.id);
         const writer = shareBuild?.recordID === record.id ? shareBuild : undefined;
         writer?.cancel.abort();
         const previous = deletingShareCaches.get(record.shareId);

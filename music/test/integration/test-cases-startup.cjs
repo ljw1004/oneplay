@@ -134,6 +134,106 @@ async function holdTokenBody(page) {
 }
 
 module.exports = {
+    async "startup: cached index timeout retries once and parks until recovery"(page) {
+        await page.route(URL + "seed-timeout", r => r.fulfill({contentType:"text/html", body:"<title>Seed</title>"}));
+        await page.goto(URL + "seed-timeout");
+        await page.evaluate(async () => {
+            const {dbPut} = await import("./dist/db.js");
+            localStorage.account_info = JSON.stringify({driveId:"fixture", displayName:"OneDrive"});
+            localStorage.oneplay_music_index_last_updated = String(Date.now() - 3_600_000);
+            await dbPut("index:fixture", {kind:"MusicData", schemaVersion:1, size:1, count:1,
+                folder:{id:"music", children:{"Saved.mp3":{id:"old"}}}});
+        });
+        await page.clock.install();
+        await page.addInitScript(() => {
+            localStorage.access_token = "fixture-token";
+            navigator.serviceWorker.register = async () => ({});
+            let online = true;
+            Object.defineProperty(navigator, "onLine", {get: () => online});
+            window._testRecoverConnection = () => {
+                online = false;
+                window.dispatchEvent(new Event("offline"));
+                online = true;
+                window.dispatchEvent(new Event("online"));
+            };
+            window._testIndexAttempts = 0;
+            window._testMusicSize = 2;
+            window._testBatchTimesOut = true;
+            const timeout = AbortSignal.timeout.bind(AbortSignal);
+            AbortSignal.timeout = milliseconds => {
+                if (milliseconds !== 45_000) return timeout(milliseconds);
+                const deadline = new AbortController();
+                window._testExpireIndexDeadline = () => deadline.abort(new DOMException("The operation timed out.", "TimeoutError"));
+                return deadline.signal;
+            };
+            const fetch = window.fetch.bind(window);
+            window.fetch = async (input, options) => {
+                const url = String(input);
+                if (!url.startsWith("https://graph.microsoft.com/v1.0/")) return fetch(input, options);
+                if (url.includes("/me/drive?")) return Response.json({id:"fixture", owner:{user:{displayName:"OneDrive"}}});
+                if (url.includes("/special/music?")) return Response.json({id:"music", name:"Music",
+                    size:window._testMusicSize, folder:{childCount:1}});
+                if (!url.endsWith("/$batch")) return new Response(null, {status:404});
+                const {requests} = JSON.parse(options.body);
+                if (requests.some(({id}) => id === "children-music")) window._testIndexAttempts++;
+                if (window._testBatchTimesOut) {
+                    window._testExpireIndexDeadline();
+                    return new Response(null, {status:503});
+                }
+                return Response.json({responses:requests.map(({id, method}) => {
+                    if (method === "PUT") return {id, status:200};
+                    if (id.startsWith("cache-")) return {id, status:404};
+                    return {id, status:200, body:{value:[{id:"new", name:"Updated.mp3", size:window._testMusicSize, file:{}}]}};
+                })});
+            };
+        });
+        const waitForPull = count => page.waitForFunction(count => window.__ONEPLAY_MUSIC_LOGS
+            .filter(({message}) => message.startsWith("pull: complete")).length >= count, count);
+        const attempts = () => page.evaluate(() => window._testIndexAttempts);
+        await page.goto(URL);
+        const saved = page.getByText("Saved.mp3", {exact:true});
+        await saved.waitFor();
+        await waitForPull(1);
+        assert(await attempts() === 1, "The first timeout counts as one refresh attempt");
+        await page.clock.fastForward(11_000);
+        await waitForPull(2);
+        assert(await attempts() === 2, "The first timeout must schedule exactly one short retry");
+        assert(await saved.isVisible(), "Keep the cached library after the retry times out");
+        const menu = page.locator("#breadcrumbs .tree-row").first().locator(".row-icon");
+        assert(!(await menu.textContent()).includes("⚠"), "Expected timeout must not add a library warning");
+        await openSettingsPage(page);
+        const refresh = page.getByRole("button", {name:"Refresh now", exact:true});
+        const lastUpdated = page.getByText("Last updated 1 hour ago", {exact:false});
+        assert(await lastUpdated.isVisible(), "A timeout must preserve the last successful update time");
+        assert(await refresh.isEnabled(), "A parked index must leave Refresh now available");
+        assert(await page.locator(".settings-index-line-row-error").count() === 0, "Expected timeout must stay quiet");
+        await page.clock.fastForward(301_000);
+        await waitForPull(3);
+        assert(await attempts() === 2, "A normal periodic check must skip a parked rebuild");
+        await refresh.click();
+        await waitForPull(4);
+        assert(await attempts() === 3, "Refresh now must allow one attempt while parked");
+        await page.clock.fastForward(11_000);
+        assert(await attempts() === 3, "A failed manual attempt must stay parked");
+
+        await page.evaluate(() => {
+            window._testBatchTimesOut = false;
+            window._testRecoverConnection();
+        });
+        await waitForPull(5);
+        assert(await attempts() === 4, "Connectivity recovery must allow a fresh rebuild");
+        assert(await page.getByText(/Last updated <1 min ago/).isVisible(), "The successful retry must commit its update time");
+        await page.evaluate(() => {
+            window._testMusicSize = 3;
+            window._testBatchTimesOut = true;
+        });
+        await refresh.click();
+        await waitForPull(6);
+        await page.clock.fastForward(11_000);
+        await waitForPull(7);
+        assert(await attempts() === 6, "A successful refresh must replenish the quiet retry budget");
+    },
+
     async "startup: unusable Music folder returns to the provider chooser"(page) {
         for (const [options, title] of [
             [{musicStatus: 404}, "Music folder missing"],

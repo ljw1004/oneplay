@@ -502,6 +502,11 @@ pulls are suppressed in signed-out/not-online states.
 
 - Pull/index operations (startup, periodic, online recovery, manual refresh)
   run through one shared single-flight coordinator.
+- A cached index rebuild that times out gets one quiet retry after ten seconds.
+  A second consecutive timeout parks that source's rebuilds until Refresh now
+  or a connectivity recovery offers another attempt. A successful rebuild or
+  current-cache verification restores the retry budget. Metadata checks and
+  other sources can still sync while browsing uses the committed index.
 - App-level status icons are owned by the OnePlay Music row; per-share rows are
   visually quiet except long-running indexing spinner/progress.
 - Live status payload additions must be backward-compatible for older test

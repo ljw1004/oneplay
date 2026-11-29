@@ -811,7 +811,7 @@ function openSettingsPage(): void {
             try {
                 const record = await shares.addFromUrl(url, signal);
                 sync.onShareAdded(record);
-                sync.requestPullFromOneDrive('settings-refresh').catch(logCatch('settings add share pull'));
+                sync.requestPullFromOneDrive('share-added').catch(logCatch('settings add share pull'));
                 log('settings:add-share success');
             } catch (e) {
                 if (signal?.aborted || isAbortError(e)) {

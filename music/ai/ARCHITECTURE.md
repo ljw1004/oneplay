@@ -379,8 +379,8 @@ A service worker (`sw.js`) ensures the app shell (HTML, JS, images) is
 available even when the network is completely unreachable — critical for
 iOS home-screen PWAs, which cannot load without it. The SW uses cache-first
 for shell assets and passthrough for all other requests (Graph API, audio
-CDN). On deploy, bump `CACHE_VERSION` in `sw.js` to trigger the update
-lifecycle.
+CDN). The deploy script stamps the build number into `CACHE_VERSION` in the
+published service worker to trigger the update lifecycle.
 
 ### Context setter over parameter threading
 
@@ -572,6 +572,6 @@ pulls are suppressed in signed-out/not-online states.
   are written via heredoc/file before execution.
 - Deploy flow forces world-readable server perms (`--perms --chmod=...`) to
   prevent static-asset 403s from restrictive remote umask.
-- Deploy counter exists as a human-visible cache-busting confirmation aid.
+- `music/deploy-counter.txt` supplies the shared build number for the PWA deployment and the iOS bundle. `npm run deploy` advances it before publishing, stamps the service worker and web Debug label, and reserves the number even if the upload fails partway through. Advance the file before an iOS-only release archive. For a coordinated release, deploy the PWA first and archive iOS with the resulting number. In Organizer, use Custom App Store Connect distribution with automatic build number management disabled so the exported bundle keeps the number stamped into Debug.
 - Integration tests that intentionally mutate auth/token state run in isolated
   throwaway profiles, not the shared manual sign-in profile.

@@ -1,5 +1,11 @@
 # OnePlay TODO
 
+## Misc
+
+1. Check that we're using minimal power. This app basically does nothing -- just download packets, send it to audio. It should be using minimal battery. However I noticed that my phone was suspiciously warm after using it. I guess we should start by measuring it? Is that under Settings > Developer > Performance Trace > Power Profiler > and enable it? What next? What should I be measuring, and how? (Can I be measuring the power used by TestFlight install, or should I do a local build? Will the two be accounted for identically?)
+2. Scrolling with the expanded view is wrong in several ways. (1) The bottom-most item in the flolder is currently part obscured by the shadow above the expanded player; instead its bottom should be allowed to scroll clear of the top of the fade, I'd guess about 12pt above it. (2) When we auto-scroll an item into view, if it's the bottom item, it should strive to leave 2pt clear of the top of the fade, but only if that's allowed for keeping the top of the item visible: the top has more priority. (3) When the player has been expanded, and then the user does just small scrolls e.g. to see if this really is the bottom of the folder, or adjust it into view, then this should NOT cause auto-collapse. I don't have a feeling for what the exact heuristic should be for what small nudges would cause collapse and which wouldn't. One idea: if you're scrolling by dragging up, then it doesn't cause auto-collapse, but if you're scrolling by dragging down, then it measures the position+velocity of your finger, and uses some kind of ballistic calculations, so that if the natural end of your gesture would result in a position that's currently obscured by the expanded player then we will do auto-collapse.
+3. I had a thought about network packets. We seem to be fetching them in fairly small buffer sizes, which must wake up the radio a lot. I imagine that if we have none or little runway, then we should make a smallish fetch say 64k or 256k just so it can finish quickly. But afterwards maybe we should fetch in chunks of 1mb or so so we don't need to keep waking the radio up?
+
 ## Google Drive support for Music
 
 We will support Google Drive (and later Dropbox) as a store of music.

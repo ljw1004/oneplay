@@ -67,11 +67,10 @@ Use only the reviewer roles named in the instructions. Every review round requir
 The agent is responsible for fully validating every change, end-to-end, autonomously. The human should not have to prompt for testing, deployment, or production verification — the agent must pursue these proactively.
 
 - Install verified OnePlay builds on LuPhone13 directly, including when the app is running or playing audio. The owner has given standing approval.
-- **Deploy before integration tests**: once changes compile, run `npm run deploy` before running Playwright integration tests. This lets the human start manual testing on production immediately while automation runs.
-- **Test before presenting to the human**: if you've made changes, they must be built, tested via Playwright, and verified (including screenshots) before telling the human it's done or asking them to look at it. You don't need to test after every individual edit — but you must test before handing off.
-- **Always verify production**: at milestone end, run Playwright against https://unto.me/oneplay/music/. The milestone is not done until production is verified.
-- **Test all UI interactions**: don't just test the happy path. Click every button, test sign-out, test error states, test on mobile viewports. If the UI has a button, verify it works.
-- **Proactively gather metrics**: timing data, track counts, cache sizes. Record them without being asked. These help the human evaluate whether the implementation meets performance goals.
+- **Choose checks that cover the change**. Verify the affected behavior before handoff. A build-number change needs artifact and version checks, with a focused UI check when the displayed number changes. Expand coverage when the change crosses more behavior or a relevant failure calls for investigation. See [Testing and Playwright practice](LEARNINGS.md#testing-and-playwright-practice).
+- **Deploy before production integration tests**. For web changes that need deployment, run `npm run deploy` before checking the affected production behavior at https://unto.me/oneplay/music/.
+- **Verify affected UI interactions**. Exercise changed controls and relevant recovery paths. Use Playwright, mobile viewports, and screenshots when they help verify the change.
+- **Gather relevant metrics**. Record timings, track counts, or cache sizes when the change affects performance or capacity.
 - **Don't wait unnecessarily**: if a background process might already be done, check before sleeping. Poll actively rather than using fixed delays.
 - When the agent needs human help (OAuth sign-in, starting sandbox-escape, other things the agent literally cannot do), treat the human as a tool: Give the exact command to run, fully spelled out, copy-pasteable; explain what the human should see and when they're done; Once the human has completed their step, the agent resumes and handles everything else — no further prompting needed. (This is different from final milestone validation, where the agent presents a walkthrough of what was built and the human evaluates the result.)
 - Solve your own obstacles. If testing requires setup (e.g. a Chromium profile for production, a running server), figure out how to set it up. Try the obvious approach first. Only ask the human if you've confirmed the obstacle truly requires human intervention. (Exception: the sandbox notes that you should use sandbox-escape only for a small allowlist of items. Do not try to be creative by using it outside that narrow remit.)
@@ -114,15 +113,12 @@ tests:
 
 1. **Always tell the user the log file** (`/tmp/oneplay-music-test.log`) so they
    can monitor via `tail -f` in parallel.
-2. **Run with a timeout** (e.g. `timeout 45` wrapping the node command) to
-   catch early failures fast. A full run of 40+ tests takes 10+ minutes;
-   if the first few all fail identically, there's no point waiting.
-3. **Check the log yourself** after the timeout — read `/tmp/oneplay-music-test.log`
-   to see which tests passed/failed and decide whether to investigate or
-   continue the full run.
-4. **Never run tests blind and wait** for the full suite to complete before
-   checking results. The user should not have to wait 10 minutes to learn
-   that every test failed for the same reason.
+2. **Filter to the affected tests and use a timeout**. Wrap the selected command
+   with a bound such as `timeout 45` to catch early failures.
+3. **Check the log yourself** after the timeout. Use the results to decide
+   whether a relevant failure needs investigation.
+4. **Check progress during longer runs**. Stop early if failures repeat for the
+   same reason.
 
 
 ## Debugging guide
@@ -142,5 +138,6 @@ Common symptoms and where to look:
 - `npm run build` — compile TypeScript to `music/dist/`.
 - `npm run watch` — compile on change.
 - `npm run serve` — static file server for repo root at `http://localhost:5500`; music app URL is `http://localhost:5500/music/`.
-- `npm run deploy` — compile + rsync to production at `https://unto.me/oneplay/music/`. Bump `CACHE_VERSION` in `music/sw.js` before deploying so the service worker update lifecycle triggers on the next visit.
+- `npm run deploy` — compile and rsync to production at `https://unto.me/oneplay/music/`. It advances `music/deploy-counter.txt` and stamps the build number into the web UI and service worker.
+- Advance `music/deploy-counter.txt` before archiving an iOS-only release. For a release of both platforms, deploy the web app first, then archive iOS at that same number. Use Custom App Store Connect distribution with Xcode’s automatic build number management disabled. Run release operations in sequence.
 - No bundler, no framework, no runtime dependencies.

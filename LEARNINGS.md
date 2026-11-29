@@ -193,9 +193,10 @@
 
 ## Testing and Playwright practice
 
+- **Match validation to the change.** Pick the smallest set of checks expected to catch its regressions. For build metadata, inspect the produced artifacts and check the displayed value if it changed. Broaden the run when the change affects shared behavior or a focused check gives a concrete reason.
 - **Reproduce the user's starting state.** For a refresh bug on a returning device, seed the old response and index, then use the same Refresh button. A fresh sign-in exercises first-time indexing and can hide the failure.
 - **Avoid `networkidle` for apps with continuous background traffic.** Use structural readiness checks/log polling instead.
-- **Run short timeout-based probes before full suites.** Early failure clustering saves long waits.
+- **Start broad runs with a short, bounded probe when broad coverage is warranted.** Early failure clustering saves long waits.
 - **Inspect test logs incrementally during long runs.** Don't wait for full completion to discover systemic failures.
 - **Isolate destructive auth/token tests in throwaway browser profiles.** Shared profiles should stay usable for manual workflows.
 - **Neutralize service-worker interference in integration harnesses.** Unregister/stub as needed to avoid stale shell or reload side effects.

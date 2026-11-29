@@ -26,7 +26,7 @@ while IFS= read -r input; do
     cp "$source" "$web/$asset"
     echo "$asset" >> "$manifest"
 done < "$inputs"
-# The native build counter is independent of the deployed PWA counter.
+# Project.xcconfig imports the shared counter used by the PWA deploy.
 sed -i '' "s/__DEPLOY_COUNTER__/$CURRENT_PROJECT_VERSION/g" "$web/dist/index.js"
 # Incremental builds must remove assets dropped from the manifest.
 mkdir -p "$SCRIPT_OUTPUT_FILE_0"

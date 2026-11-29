@@ -186,6 +186,7 @@
 				"$(SRCROOT)/../tsconfig.json",
 				"$(SRCROOT)/../package.json",
 				"$(SRCROOT)/../package-lock.json",
+				"$(SRCROOT)/../deploy-counter.txt",
 				"$(SRCROOT)/Project.xcconfig",
 			);
 			name = "Compile and bundle OnePlay";

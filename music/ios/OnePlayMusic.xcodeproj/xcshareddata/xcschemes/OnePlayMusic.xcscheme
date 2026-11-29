@@ -8,5 +8,16 @@
   </TestableReference></Testables></TestAction>
   <LaunchAction buildConfiguration="Debug" useCustomWorkingDirectory="NO" launchStyle="0"><BuildableProductRunnable runnableDebuggingMode="0"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="AA0000000000000000000004" BuildableName="OnePlayMusic.app" BlueprintName="OnePlayMusic" ReferencedContainer="container:OnePlayMusic.xcodeproj"/></BuildableProductRunnable></LaunchAction>
   <ProfileAction buildConfiguration="Release"><BuildableProductRunnable runnableDebuggingMode="0"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="AA0000000000000000000004" BuildableName="OnePlayMusic.app" BlueprintName="OnePlayMusic" ReferencedContainer="container:OnePlayMusic.xcodeproj"/></BuildableProductRunnable></ProfileAction>
-  <AnalyzeAction buildConfiguration="Debug"/><ArchiveAction buildConfiguration="Release" revealArchiveInOrganizer="YES"/>
+  <AnalyzeAction buildConfiguration="Debug"/>
+  <ArchiveAction buildConfiguration="Release" revealArchiveInOrganizer="YES">
+    <PostActions>
+      <ExecutionAction ActionType="Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.ShellScriptAction">
+        <ActionContent title="Attach MSAL debug symbols" scriptText="/bin/bash &quot;$SRCROOT/attach-msal-symbols.sh&quot; &quot;$ARCHIVE_PATH&quot;">
+          <EnvironmentBuildable>
+            <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="AA0000000000000000000004" BuildableName="OnePlayMusic.app" BlueprintName="OnePlayMusic" ReferencedContainer="container:OnePlayMusic.xcodeproj"/>
+          </EnvironmentBuildable>
+        </ActionContent>
+      </ExecutionAction>
+    </PostActions>
+  </ArchiveAction>
 </Scheme>

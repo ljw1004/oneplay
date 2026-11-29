@@ -18,11 +18,17 @@ body{background:var(--bg-header);height:100%;display:flex;flex-direction:column;
 #status{font-size:1.2rem;text-align:center;width:100%;background:var(--bg-surface);flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;}
 #status[hidden]{display:none;}
 /* Headers and the song list share one text edge and one marker column. */
-:root{--tree-text-left:36px;--tree-marker-left:9px;--tree-marker-size:22px;}
+:root{--tree-text-left:36px;--tree-marker-left:9px;--tree-marker-size:22px;--drawer-fade-height:24px;}
 #tree-container{display:flex;flex-direction:column;flex:1;min-height:0;width:100%;transition:opacity 150ms ease-out;}
 #tree-container[hidden]{display:none;}
 #breadcrumbs{background:var(--bg-header);color:white;flex-shrink:0;position:relative;z-index:1;}
 #children{flex:1;overflow-x:hidden;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:none;min-height:0;background:var(--bg-surface);}
+/* Give the last row room to clear the fade when the drawer shares the viewport. */
+@media (orientation:portrait), (height > 500px){
+    body:has(> #footer.visible.expanded:not([hidden])) #children:not(:empty)::after{
+        content:"";display:block;height:calc(var(--drawer-fade-height) + 12px);
+    }
+}
 .tree-row{min-height:var(--row-height);display:flex;align-items:center;position:relative;cursor:pointer;padding:0 12px;font-size:0.95rem;}
 .tree-row:active{background:var(--bg-tap);}
 .tree-row.folder{font-weight:var(--font-weight-bold);}
@@ -180,7 +186,9 @@ to{transform:rotate(360deg);}
 #footer.expanded::before{
     content:"";position:absolute;pointer-events:none;
     left:calc(0px - env(safe-area-inset-left));right:calc(0px - env(safe-area-inset-right));
-    bottom:calc(100% + 1px);height:24px;
+    /* The 1px offset takes the footer border into account, so the fade starts
+       exactly one fade-height above the footer's outer edge. */
+    bottom:calc(100% + 1px);height:var(--drawer-fade-height);
     background:linear-gradient(to top,var(--player-cast-shadow),30%,transparent);
 }
 .footer-bar{display:grid;grid-template-columns:auto 1fr auto;gap:4px;align-items:center;padding:4px 12px;padding-bottom:calc(4px + env(safe-area-inset-bottom) / 2);}

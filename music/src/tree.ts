@@ -138,7 +138,7 @@ export interface TreeView {
     /** Called on every selectedPath change (folder click, breadcrumb, setSelectedPath).
      *  Wired by index.ts to persist oneplay_music_view to localStorage. */
     onPathChange: (path: FolderPath) => void;
-    /** A folder action or scroll input from the listener, independent of scroll events. */
+    /** A folder action or deliberate browse gesture that requests the compact player. */
     onBrowse: () => void;
     /** Physical icons use the same scoped path for a marked folder and its ancestors. */
     setOfflineIcons(favorites: OfflineIcons, folders?: FolderIcons): void;
@@ -211,14 +211,21 @@ export function createTree(
     const childrenEl = container.querySelector<HTMLElement>('#children')!;
     const trackRow = (path: FolderPath) => childrenEl.querySelector<HTMLElement>(
         `.tree-row.file[data-path="${CSS.escape(JSON.stringify(path))}"]`);
-    /** Include overlays that can cover the viewport without resizing it. */
+    const expandedFooter = () => document.querySelector<HTMLElement>('#footer.visible.expanded:not([hidden])');
+    /** The fade and other overlays can cover the viewport without resizing it. */
     function visibleListBounds() {
         const list = childrenEl.getBoundingClientRect();
         const logTop = document.querySelector('#log-panel.visible')?.getBoundingClientRect().top;
-        const footer = document.querySelector('#footer.expanded');
-        const footerTop = footer && getComputedStyle(footer).position === 'fixed'
-            ? footer.getBoundingClientRect().top : window.innerHeight;
-        return {top: Math.max(list.top, 0), bottom: Math.min(list.bottom, footerTop, logTop ?? window.innerHeight)};
+        const footer = expandedFooter();
+        const footerTop = footer?.getBoundingClientRect().top ?? window.innerHeight;
+        const style = footer && getComputedStyle(footer);
+        const fadeTop = style && style.position !== 'fixed'
+            ? footerTop - parseFloat(style.getPropertyValue('--drawer-fade-height')) : undefined;
+        return {
+            top: Math.max(list.top, 0),
+            bottom: Math.min(list.bottom, fadeTop ?? footerTop, logTop ?? window.innerHeight),
+            fadeTop,
+        };
     }
     const trail = document.createElement('div');
     trail.className = 'folder-trail';
@@ -247,6 +254,8 @@ export function createTree(
         initialScrollMap ? Object.entries(initialScrollMap) : [],
     );
     let scrollRafPending = false;
+    // Listener scroll input takes precedence over a marker reveal still waiting for the drawer transition.
+    let listInputRevision = 0;
     // A restored bottom offset can be temporarily above the current maximum
     // while the native player is still preparing its first footer.
     let clampedInitialScroll: { readonly top: number; readonly applied: number } | undefined;
@@ -500,12 +509,21 @@ export function createTree(
             if (selectedPath === requested) view.onPathChange(selectedPath);
         },
         revealTrack(path) {
-            // A folder transition can temporarily unclip the list, disabling scrolling.
-            childrenEl.style.overflow = '';
             const parent = path.slice(0, -1);
             if (!pathEquals(parent, previousPath ?? selectedPath)) view.setSelectedPath(parent);
             view.closeSearchMode();
-            trackRow(path)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            // A folder transition can temporarily unclip the list, disabling scrolling.
+            childrenEl.style.overflow = '';
+            const row = trackRow(path);
+            if (!row) return;
+            const {top, bottom, fadeTop} = visibleListBounds();
+            if (bottom <= top) return;
+            const bounds = row.getBoundingClientRect();
+            const bottomTarget = row === childrenEl.lastElementChild && fadeTop !== undefined
+                ? Math.min(bottom, fadeTop - 2) : bottom;
+            // The top wins if the whole row and its requested clearance cannot fit.
+            const delta = Math.min(Math.floor(bounds.top - top), Math.max(0, Math.ceil(bounds.bottom - bottomTarget)));
+            if (delta) childrenEl.scrollTop += delta;
         },
         captureMarkerReveal() {
             if (!playbackInfo || !previousPath || searchModeOpen || selectModeActive || container.hidden) return;
@@ -515,9 +533,10 @@ export function createTree(
             if (!marker?.height) return;
             const before = visibleListBounds();
             if (marker.top < before.top || marker.bottom > before.bottom) return;
+            const revision = listInputRevision;
             return () => {
                 if (!playbackInfo || !previousPath || !pathEquals(playbackInfo.track, path) || !pathEquals(folder, previousPath)
-                    || searchModeOpen || selectModeActive || container.hidden) return;
+                    || searchModeOpen || selectModeActive || container.hidden || listInputRevision !== revision) return;
                 const marker = trackRow(path)?.querySelector('.track-indicator')?.getBoundingClientRect();
                 if (!marker?.height) return;
                 const {top, bottom} = visibleListBounds();
@@ -1225,29 +1244,76 @@ export function createTree(
         }
     }
 
+    /** List input can interrupt a pending reveal or Play without closing an open drawer. */
+    function recordListInput(beganExpanded: boolean): void {
+        listInputRevision++;
+        if (!beganExpanded) view.onBrowse();
+    }
+
     // Observe input before browsers report identical scroll events for users and scripts.
     childrenEl.addEventListener('wheel', event => {
-        if (!event.ctrlKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) view.onBrowse();
+        if (!event.ctrlKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) recordListInput(!!expandedFooter());
     }, {passive: true});
-    let panStart: Touch | undefined;
+    let pan: {
+        start: Touch;
+        expanded: boolean;
+        browsing: boolean;
+        y: number;
+        time: number;
+        distance: number;
+        velocity: number;
+    } | undefined;
     childrenEl.addEventListener('touchstart', event => {
-        panStart = event.touches.length === 1 ? event.touches[0] : undefined;
+        const start = event.touches.length === 1 ? event.touches[0] : undefined;
+        pan = start && {
+            start, expanded: !!expandedFooter(), browsing: false,
+            y: start.clientY, time: event.timeStamp, distance: 0, velocity: 0,
+        };
     }, {passive: true});
     childrenEl.addEventListener('touchmove', event => {
-        if (!panStart || event.touches.length !== 1) return;
-        const touch = event.touches[0];
-        if (touch.identifier !== panStart.identifier) return;
-        const y = Math.abs(touch.clientY - panStart.clientY);
-        if (y < 8 || y <= Math.abs(touch.clientX - panStart.clientX)) return;
-        panStart = undefined;
-        view.onBrowse();
+        const touch = event.touches.length === 1 ? event.touches[0] : undefined;
+        if (!pan || touch?.identifier !== pan.start.identifier) {
+            pan = undefined;
+            return;
+        }
+        const distanceSinceSample = touch.clientY - pan.y;
+        // A duplicate coordinate near lift carries no new speed information.
+        if (Math.abs(distanceSinceSample) >= 1) {
+            const elapsed = event.timeStamp - pan.time;
+            pan.distance = distanceSinceSample;
+            pan.velocity = elapsed > 0 && elapsed <= 80 ? distanceSinceSample / elapsed : 0;
+            pan.y = touch.clientY;
+            pan.time = event.timeStamp;
+        }
+        const distance = Math.abs(touch.clientY - pan.start.clientY);
+        if (pan.browsing || distance < (pan.expanded ? 2 : 8)
+            || distance <= Math.abs(touch.clientX - pan.start.clientX)) return;
+        pan.browsing = true;
+        recordListInput(pan.expanded);
     }, {passive: true});
-    childrenEl.addEventListener('touchend', () => { panStart = undefined; }, {passive: true});
-    childrenEl.addEventListener('touchcancel', () => { panStart = undefined; }, {passive: true});
+    childrenEl.addEventListener('touchend', event => {
+        const ended = pan;
+        pan = undefined;
+        const touch = event.changedTouches[0];
+        if (!ended?.expanded || touch?.identifier !== ended.start.identifier || event.touches.length) return;
+        const downward = touch.clientY - ended.start.clientY;
+        if (downward < 30 || downward <= Math.abs(touch.clientX - ended.start.clientX)
+            || touch.clientY < ended.y - 1 || ended.distance < 0) return;
+        const {fadeTop} = visibleListBounds();
+        if (fadeTop === undefined) return;
+        // Estimate stopping distance with constant deceleration in CSS px/ms².
+        // Bound the extra reach and discard momentum after a pause.
+        const velocity = event.timeStamp - ended.time <= 80 ? ended.velocity : 0;
+        const deceleration = 0.012;
+        const coastingDistance = Math.min(60, velocity ** 2 / (2 * deceleration));
+        if (touch.clientY + coastingDistance >= fadeTop) view.onBrowse();
+    }, {passive: true});
+    childrenEl.addEventListener('touchcancel', () => { pan = undefined; }, {passive: true});
+    document.addEventListener('visibilitychange', () => { pan = undefined; });
     childrenEl.addEventListener('keydown', event => {
         if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
         if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)
-            || (event.key === ' ' && event.target === childrenEl)) view.onBrowse();
+            || (event.key === ' ' && event.target === childrenEl)) recordListInput(!!expandedFooter());
     });
 
     // -- Scroll position tracking (M10) ----------------------------------------

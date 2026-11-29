@@ -14,14 +14,16 @@ module.exports = {
             const {dbPut, audioPut} = await import('./dist/db.js');
             const tracks = Object.fromEntries(Array.from({length: 70}, (_, i) =>
                 [`Track ${String(i + 1).padStart(2, '0')}.mp3`, {id: String(i)}]));
-            await dbPut('index:fixture', {kind: 'MusicData', schemaVersion: 1, count: 71, size: 710,
+            await dbPut('index:fixture', {kind: 'MusicData', schemaVersion: 1, count: 72, size: 720,
                 folder: {id: 'root', children: {Album: {id: 'album', children: tracks},
-                    Empty: {id: 'empty', children: {}}, Other: {id: 'other', children: {'Uncached.mp3': {id: 'other-file'}}}}}});
+                    Empty: {id: 'empty', children: {}}, Short: {id: 'short', children: {'Short.mp3': {id: 'short-file'}}},
+                    Other: {id: 'other', children: {'Uncached.mp3': {id: 'other-file'}}}}}});
             await dbPut('favorites', {updatedAt: 1, version: 1, favorites: [], folderPins: [
                 {sourceRootKey: 'fixture', driveId: 'fixture', itemId: 'album', path: ['Album'], isFolder: true},
+                {sourceRootKey: 'fixture', driveId: 'fixture', itemId: 'short', path: ['Short'], isFolder: true},
             ]});
             const blob = await (await fetch('drawer.wav')).blob();
-            for (const id of ['0', '30', '34', '35', '36', '69']) await audioPut('fixture:' + id, blob);
+            for (const id of ['0', '30', '34', '35', '36', '69', 'short-file']) await audioPut('fixture:' + id, blob);
             localStorage.account_info = JSON.stringify({driveId: 'fixture', displayName: 'Fixture'});
             localStorage.oneplay_music_view = JSON.stringify({path: folder, expanded: false}); // Legacy record.
             localStorage.demo_oneplay_music_view = JSON.stringify({path: ['OnePlay Music'], expanded: true, autoExpand: false});
@@ -50,8 +52,30 @@ module.exports = {
             const list = document.querySelector('#children');
             const bounds = list.getBoundingClientRect();
             const marker = (el.querySelector('.track-indicator') ?? el).getBoundingClientRect();
-            return {scroll: list.scrollTop, top: marker.top, bottom: marker.bottom, viewportBottom: bounds.bottom};
+            const footer = document.querySelector('#footer');
+            const fade = parseFloat(getComputedStyle(footer, '::before').height);
+            return {scroll: list.scrollTop, top: marker.top, bottom: marker.bottom, viewportBottom: bounds.bottom,
+                fadeTop: footer.getBoundingClientRect().top - fade};
         });
+        // Explicit sample times distinguish speed from endpoint without sleeps or browser coalescing.
+        const pan = (samples, releaseDelay = 0, end = 'touchend') => list.evaluate((el, {samples, releaseDelay, end}) => {
+            const footer = document.querySelector('#footer');
+            const fadeTop = footer.getBoundingClientRect().top - parseFloat(getComputedStyle(footer, '::before').height);
+            const dispatch = (type, clientY, timeStamp) => {
+                const touch = new Touch({identifier: 19, target: el, clientX: 140, clientY});
+                const event = new TouchEvent(type, {bubbles: true, changedTouches: [touch],
+                    touches: type === 'touchstart' || type === 'touchmove' ? [touch] : []});
+                Object.defineProperty(event, 'timeStamp', {value: timeStamp});
+                el.dispatchEvent(event);
+            };
+            for (const [i, [offset, time]] of samples.entries()) {
+                dispatch(i === 0 ? 'touchstart' : 'touchmove', fadeTop + offset, time);
+            }
+            const expandedBeforeRelease = footer.classList.contains('expanded');
+            const [offset, time] = samples.at(-1);
+            dispatch(end, fadeTop + offset, time + releaseDelay);
+            return expandedBeforeRelease;
+        }, {samples, releaseDelay, end});
         const nearBottom = async (row, clearance = 18) => row.evaluate((el, clearance) => {
             const list = document.getElementById('children');
             list.scrollTop += el.getBoundingClientRect().bottom - list.getBoundingClientRect().bottom + clearance;
@@ -69,7 +93,7 @@ module.exports = {
         const openedMs = Date.now() - initiated;
         const after = await measure(rows.nth(34));
         assert.equal(JSON.stringify((await stored()).path), JSON.stringify(folder));
-        assert.ok(after.scroll > before.scroll && Math.abs(after.bottom - after.viewportBottom) <= 1, JSON.stringify({before, after}));
+        assert.ok(after.scroll > before.scroll && Math.abs(after.bottom - after.fadeTop) <= 1, JSON.stringify({before, after}));
         emit(`    70 rows, Play to settled drawer and audio ${openedMs}ms, marker and list ${JSON.stringify({before, after})}`);
 
         await list.evaluate(el => { el.scrollTop += 20; });
@@ -78,6 +102,22 @@ module.exports = {
         await page.mouse.wheel(60, 0);
         await layout(true);
         await page.mouse.wheel(0, 60);
+        await layout(true);
+        await list.evaluate(el => el.dispatchEvent(new KeyboardEvent('keydown', {key: 'PageDown'})));
+        await layout(true);
+        const fastNearFade = [[-65, 0], [-42, 20], [-20, 35]];
+        const staysOpen = async (samples, releaseDelay, end) => {
+            assert.equal(await pan(samples, releaseDelay, end), true, 'The drawer stays open while the finger is down');
+            assert.equal(await grip.getAttribute('aria-expanded'), 'true');
+        };
+        await staysOpen([[-65, 0], [-42, 130], [-20, 250]]);
+        await staysOpen([[-12, 0], [1, 15]]);
+        await staysOpen([[-12, 0], [-65, 20]]);
+        await staysOpen([[-130, 0], [-95, 20], [-70, 30]]);
+        await staysOpen([[-100, 0], [5, 20], [2, 150]]);
+        await staysOpen(fastNearFade, 110);
+        await staysOpen(fastNearFade, 0, 'touchcancel');
+        assert.equal(await pan([...fastNearFade, [-20, 45]]), true, 'A duplicate sample still closes on release');
         await layout(false);
         assert.equal((await stored()).autoExpand, true);
         await playing();
@@ -89,8 +129,19 @@ module.exports = {
         await playing();
         await play.click();
         await layout(true);
-        await page.mouse.move(140, after.viewportBottom - 10);
-        await page.mouse.wheel(0, 30);
+        // Deliver a real pan through the row and let native scrolling start before release.
+        const touch = await page.context().newCDPSession(page);
+        await touch.send('Emulation.setTouchEmulationEnabled', {enabled: true});
+        const fadeTop = (await measure(rows.nth(34))).fadeTop;
+        const start = Date.now() / 1000;
+        for (const [i, [offset, time]] of fastNearFade.entries()) {
+            await touch.send('Input.dispatchTouchEvent', {type: i ? 'touchMove' : 'touchStart',
+                touchPoints: [{x: 140, y: Math.round(fadeTop + offset)}], timestamp: start + time / 1000});
+        }
+        assert.equal(await grip.getAttribute('aria-expanded'), 'true');
+        await touch.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: [], timestamp: start + 0.04});
+        await touch.send('Emulation.setTouchEmulationEnabled', {enabled: false});
+        await touch.detach();
         await layout(false);
         await nearBottom(rows.nth(34));
         await play.focus();
@@ -98,7 +149,19 @@ module.exports = {
         await layout(true);
         assert.equal(await active(), 'footer-playpause');
         const manual = await measure(rows.nth(34));
-        assert.ok(Math.abs(manual.bottom - manual.viewportBottom) <= 1);
+        assert.ok(Math.abs(manual.bottom - manual.fadeTop) <= 1);
+        await pan(fastNearFade);
+        await layout(false);
+        await nearBottom(rows.nth(34));
+        const beforeNudge = await measure(rows.nth(34));
+        await list.evaluate(el => {
+            document.querySelector('.footer-gripper').click();
+            el.dispatchEvent(new WheelEvent('wheel', {deltaY: 3}));
+            el.scrollTop += 3;
+        });
+        await layout(true);
+        assert.ok(Math.abs((await measure(rows.nth(34))).scroll - beforeNudge.scroll - 3) <= 1,
+            'A nudge during opening takes precedence over the marker adjustment');
         await mode.click();
         await grip.click();
         await layout(false);
@@ -205,6 +268,34 @@ module.exports = {
         await page.waitForFunction(() => window._testPlayback.getInfo().track.at(-1) === 'Track 36.mp3');
         await layout(true);
         await rows.nth(69).click();
+        await layout(true);
+        await playing();
+        const lastRow = rows.last();
+        const chevron = page.locator('.footer-indicator');
+        const origin = url.includes('localhost') ? 'local' : 'production';
+        const screenshot = name => page.screenshot({path: `/tmp/oneplay-misc2-${origin}-${name}.png`});
+        const lastRowBounds = () => lastRow.evaluate(row => {
+            const footer = document.querySelector('#footer');
+            const fadeTop = footer.getBoundingClientRect().top - parseFloat(getComputedStyle(footer, '::before').height);
+            const bounds = row.getBoundingClientRect();
+            return {top: bounds.top - row.parentElement.getBoundingClientRect().top, gap: fadeTop - bounds.bottom};
+        });
+        await list.evaluate(el => { el.scrollTop = el.scrollHeight; });
+        const manualEnd = await lastRowBounds();
+        assert.ok(Math.abs(manualEnd.gap - 12) <= 1, manualEnd);
+        await screenshot('manual-end');
+        await list.evaluate(el => { el.scrollTop = 0; });
+        await chevron.click();
+        const revealedEnd = await lastRowBounds();
+        assert.ok(Math.abs(revealedEnd.gap - 2) <= 1 && revealedEnd.top >= -1, revealedEnd);
+        await screenshot('auto-reveal');
+        // A wrapped title taller than the usable list keeps its first line visible.
+        await lastRow.locator('.row-name').evaluate(el => { el.textContent = 'A long title '.repeat(150); });
+        await list.evaluate(el => { el.scrollTop = 0; });
+        await chevron.click();
+        const tallEnd = await lastRowBounds();
+        assert.ok(Math.abs(tallEnd.top) <= 1 && tallEnd.gap < -20, tallEnd);
+        emit(`    Last-row geometry ${JSON.stringify({manualEnd, revealedEnd, tallEnd})}`);
         await finish('Track 70.mp3');
         await layout(false);
         assert.equal((await stored()).autoExpand, true);
@@ -249,6 +340,12 @@ module.exports = {
         await dispatchAudioTimeupdate(page);
         assert.equal(await audio.evaluate(el => el.paused), false, 'Replay after the last track starts a fresh Timer');
         await layout(true);
+        await page.locator('#breadcrumbs .tree-row').first().locator('.row-name').click();
+        await list.locator('.tree-row.folder').filter({hasText: 'Short'}).click();
+        await rows.first().click();
+        await layout(true);
+        assert.ok((await lastRowBounds()).gap > 12, 'A short folder already has enough clearance');
+        assert.equal(await list.evaluate(el => el.scrollHeight - el.clientHeight), 0, 'Short folders have no spurious scroll range');
     },
 
     /** A command receipt proves which run accepted Play, even when the live sample arrives first. */
@@ -782,14 +879,19 @@ module.exports = {
             const list = document.querySelector('#children');
             const row = list.querySelector('.track-indicator')?.closest('.tree-row');
             const r = row?.getBoundingClientRect(), l = list.getBoundingClientRect();
+            const footer = document.querySelector('#footer');
+            const bottom = footer.classList.contains('expanded')
+                ? footer.getBoundingClientRect().top - parseFloat(getComputedStyle(footer, '::before').height) : l.bottom;
             return {path: row && JSON.parse(row.dataset.path).slice(-2).join('/'), scroll: list.scrollTop,
-                visible: !!r && r.top >= l.top - 1 && r.bottom <= l.bottom + 1};
+                visible: !!r && r.top >= l.top - 1 && r.bottom <= bottom + 1};
         });
         const next = () => page.locator('.scrubber-edge-button.right').click();
         // Only the top three pixels of 25 are visible. Next should bring all of 26 into view.
         await page.locator('#children').evaluate(list => {
             const r = list.querySelector('.track-indicator').closest('.tree-row').getBoundingClientRect();
-            list.scrollTop += r.top - list.getBoundingClientRect().bottom + 3;
+            const footer = document.querySelector('#footer');
+            const fadeTop = footer.getBoundingClientRect().top - parseFloat(getComputedStyle(footer, '::before').height);
+            list.scrollTop += r.top - fadeTop + 3;
         });
         await next();
         assert.equal((await state()).path, 'A/26');

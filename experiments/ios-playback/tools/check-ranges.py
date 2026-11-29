@@ -24,7 +24,8 @@ class Fixture(BaseHTTPRequestHandler):
         requests.append((self.path, bounds))
         lo, hi = map(int, re.fullmatch(r'bytes=(\d+)-(\d+)', bounds).groups())
         if self.path.startswith('/window'):
-            length = (128 if self.path in ('/window-successor', '/window-seek', '/window-metered-ahead') else 12) * block
+            large = self.path.startswith('/window-refill-') or self.path in ('/window-successor', '/window-seek', '/window-metered-ahead')
+            length = (128 if large else 12) * block
             self.send_response(206)
             self.send_header('Content-Range', f'bytes {lo}-{hi}/{length}')
             self.send_header('Content-Length', str(hi-lo+1))
@@ -107,6 +108,9 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server, TemporaryDirector
     source = Path(temp)/'test.swift'
     source.write_text('''
 import Foundation
+// The standalone transport has no link to the account module.
+enum NativeAccountError: Error { case missingRecording }
+
 @main struct Check {
     static func main() throws {
         let base = URL(string: CommandLine.arguments[1])!
@@ -250,6 +254,70 @@ import Foundation
         let successor = try MediaRanges(location("window-metered-ahead", size: 128*65536), speculative: true, trace: { _ in })
         try successor.extendMeteredWindow(through: 100*65536)
         successor.cancelAndDrain()
+        let b = Int64(MediaRanges.block)
+        // Even when the trigger window is smaller than 1 MiB, a normal metered refill asks for
+        // 16 blocks. Stop at a cached block inside that extension to avoid duplicate transfer.
+        for (name, end) in [("metered", 20*b), ("cached", 12*b), ("tail", 127*b)] {
+            let refillPool = MediaPool()
+            let refill = try MediaRanges(location("window-refill-" + name, size: 128*b), pool: refillPool,
+                                         speculative: false, trace: { _ in })
+            let start = name == "tail" ? 120*b : 4*b
+            for offset in stride(from: Int(start-4*b), to: Int(start), by: Int(b)) {
+                refillPool.store(Data(repeating: UInt8(offset/Int(b)), count: Int(b)), for: refill.file, at: Int64(offset))
+            }
+            if name == "cached" { refillPool.store(Data(repeating: 12, count: Int(b)), for: refill.file, at: end) }
+            _ = try refill.read(start-4*b, 1)
+            try refill.extendMeteredWindow(through: start+4*b-1)
+            let part = try refill.read(start, Int(end-start))
+            precondition(part.count == end-start && part.last == UInt8(end/b-1))
+            refill.cancelAndDrain()
+        }
+        // Hold completion of a fully published opening. Its first continuation still waits
+        // for the rolling Wi-Fi window to allow a full refill instead of issuing a tiny GET.
+        let earlyWiFiPool = MediaPool(unmeteredWiFi: { true })
+        let openingRead = DispatchGroup()
+        let allowRefill = DispatchGroup()
+        openingRead.enter()
+        allowRefill.enter()
+        let smallWindowInspected = DispatchSemaphore(value: 0)
+        let fullWindowInspected = DispatchSemaphore(value: 0)
+        let openingCompleting = DispatchSemaphore(value: 0)
+        let releaseCompletion = DispatchSemaphore(value: 0)
+        let wifiOpeningWindow = MediaRanges.SuccessorWindow {
+            if openingRead.wait(timeout: .now()) == .timedOut { return 4*b }
+            if allowRefill.wait(timeout: .now()) == .success {
+                fullWindowInspected.signal()
+                return 20*b
+            }
+            smallWindowInspected.signal()
+            return 5*b
+        }
+        let wifiOpening = try MediaRanges(location("window-refill-wifi", size: 128*b), pool: earlyWiFiPool,
+                                          speculative: true, successorWindow: wifiOpeningWindow, trace: { trace in
+            if trace.hasPrefix("offset=0 ") {
+                openingCompleting.signal()
+                precondition(releaseCompletion.wait(timeout: .now()+5) == .success)
+            }
+        })
+        let continuationReady = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do {
+                _ = try wifiOpening.read(0, Int(4*b))
+                openingRead.leave()
+                let part = try wifiOpening.read(4*b, Int(16*b))
+                precondition(part.last == 19)
+            } catch { fatalError(error.localizedDescription) }
+            continuationReady.signal()
+        }
+        precondition(openingCompleting.wait(timeout: .now()+3) == .success)
+        precondition(smallWindowInspected.wait(timeout: .now()+3) == .success)
+        allowRefill.leave()
+        wifiOpeningWindow.changed.signal()
+        precondition(fullWindowInspected.wait(timeout: .now()+3) == .success)
+        releaseCompletion.signal()
+        precondition(continuationReady.wait(timeout: .now()+3) == .success)
+        wifiOpening.cancelAndDrain()
+        wifiOpeningWindow.releaseAtJoin()
         let ledger = MediaRanges.Budget()
         let specPool = MediaPool()
         for n in 1...2 {
@@ -318,8 +386,7 @@ import Foundation
         // A sparse current track leaves 1 MB before EOF. The unmetered successor may fill the remaining
         // 5 MB, even when Core Audio scans beyond the narrow preparation budget before producing PCM.
         let windowPool = MediaPool(unmeteredWiFi: { true })
-        let b = Int64(MediaRanges.block)
-        var allowance: Int64 = 5_000_000
+        var allowance = 75*b
         let growingWindow = MediaRanges.SuccessorWindow { allowance }
         let next = try MediaRanges(location("window-successor", size: 128*b), drive: "d", item: "next",
                                    pool: windowPool, speculative: true, successorWindow: growingWindow, trace: { _ in })
@@ -389,9 +456,12 @@ import Foundation
     assert [r for p, r in requests if p == '/window-next-cancel'] == [f'bytes=0-{4*block-1}', f'bytes={block}-{5*block-1}']
     assert [r for p, r in requests if p == '/window-next-opening'] == [f'bytes=0-{4*block-1}', f'bytes={11*block}-{12*block-1}']
     assert [r for p, r in requests if p == '/window-successor'] == [
-        f'bytes=0-{76*block-1}', f'bytes={127*block}-{128*block-1}', f'bytes={76*block}-{91*block-1}']
+        f'bytes=0-{75*block-1}', f'bytes={127*block}-{128*block-1}', f'bytes={75*block}-{91*block-1}']
     sought = [r for p, r in requests if p == '/window-seek']
     assert sought == [f'bytes={4*block}-{97*block-1}', f'bytes={97*block}-{101*block-1}'], sought
     assert [r for p, r in requests if p == '/window-metered-ahead'] == [f'bytes=0-{32*block-1}']
+    for name, start, end in [('metered', 4, 20), ('cached', 4, 12), ('tail', 120, 127)]:
+        assert [r for p, r in requests if p == '/window-refill-' + name] == [f'bytes={start*block}-{end*block-1}']
+    assert [r for p, r in requests if p == '/window-refill-wifi'] == [f'bytes=0-{4*block-1}', f'bytes={4*block}-{20*block-1}']
     assert not stalled_fixture.is_set(), "Decoder failed to make progress before fixture timeout"
     server.shutdown()

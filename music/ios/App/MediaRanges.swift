@@ -117,19 +117,21 @@ final class MediaPool: @unchecked Sendable {
         }
     }
 
-    /// Find just the first hole in an aligned window. Inspecting residency does not affect LRU order.
-    func firstGap(_ file: File, in bounds: Range<Int64>) -> Range<Int64>? {
+    /// Find the first hole starting within the aligned window. Extend its search for a minimum fill.
+    /// A cached block or EOF always bounds the result. Inspecting residency does not affect LRU order.
+    func firstGap(_ file: File, in bounds: Range<Int64>, minimumLength: Int64 = 0) -> Range<Int64>? {
         lock.withLock {
             var start = bounds.lowerBound
             while start < bounds.upperBound && blocks[Block(file: file, offset: start)] != nil {
                 start += Int64(MediaRanges.block)
             }
             guard start < bounds.upperBound else { return nil }
+            let limit = max(bounds.upperBound, start + min(minimumLength, file.size - start))
             var end = start + Int64(MediaRanges.block)
-            while end < bounds.upperBound && blocks[Block(file: file, offset: end)] == nil {
+            while end < limit && blocks[Block(file: file, offset: end)] == nil {
                 end += Int64(MediaRanges.block)
             }
-            return start..<min(end, bounds.upperBound)
+            return start..<min(end, limit)
         }
     }
 
@@ -357,6 +359,7 @@ final class MediaRanges: @unchecked Sendable {
     // Four blocks cover about 6.5 seconds at 320 kbit/s, plus a separate decoder tail probe.
     static let openingPrefix = Int64(4 * block)
     static let wifiWindow: Int64 = 6_000_000
+    private static let refillBytes = Int64(16 * block)
     private let successorWindow: SuccessorWindow?
     // A foreground range hint until the first PCM. The decoder still chooses its exact cursor.
     var meteredSeekByte: Int64 = 0
@@ -524,7 +527,7 @@ final class MediaRanges: @unchecked Sendable {
         return (active, response)
     }
 
-    /// Size the rolling range from the last decoded byte to the estimated future position.
+    /// Keep the earlier metered trigger so even a low-bitrate recording has time to refill.
     func extendMeteredWindow(through target: Int64) throws {
         guard !speculative else { return }
         // Include the block containing the time estimate when the shared window rounds down.
@@ -534,26 +537,33 @@ final class MediaRanges: @unchecked Sendable {
         try extendWindow(from: lastReadEnd, to: lastReadEnd + min(bytes, file.size - lastReadEnd), wifiOnly: false)
     }
 
-    /// Rolling forward transfers are shared with demand. Only unmetered Wi-Fi expands the successor window.
-    func extendWindow(from start: Int64, to end: Int64, wifiOnly: Bool = true) throws {
-        guard !grant.isRejected, !wifiOnly || pool.unmeteredWiFi(), end > start else { return }
+    /// Rolling forward transfers are shared with demand. Return a trailing gap only when waiting to batch it.
+    @discardableResult
+    func extendWindow(from start: Int64, to end: Int64, wifiOnly: Bool = true) throws -> Range<Int64>? {
+        guard !grant.isRejected, !wifiOnly || pool.unmeteredWiFi(), end > start else { return nil }
         if let stream = forward {
-            guard stream.response.isFinished else { return }
-            windowFailed = stream.response.failure != nil && !stream.response.transportCancelled && !stream.response.networkLost
+            let finished = stream.response.isFinished
+            // All blocks can be available while URLSession is still collecting task metrics.
+            guard finished || stream.response.availableEnd == stream.response.bounds.upperBound else { return nil }
+            windowFailed = finished && stream.response.failure != nil && !stream.response.transportCancelled && !stream.response.networkLost
             forward = nil
         }
-        guard !windowFailed else { return }
+        guard !windowFailed else { return nil }
         let block = Int64(Self.block)
         let upper = end >= file.size ? file.size : end / block * block
         let lower = start / block * block
-        guard lower < upper, let gap = pool.firstGap(file, in: lower..<upper) else { return }
-        // Batch small extensions to a covered prefix. Always fill an initial gap, a hole, or EOF.
-        let batch = wifiOnly ? 4*Self.block : min(4*Self.block, max(Self.block, Int(end-start)/4))
-        if gap.lowerBound > lower && gap.upperBound == upper && upper < file.size && gap.count < batch { return }
+        // Wi-Fi batches inside its wide window. Metered refills can extend beyond the trigger window.
+        let minimumLength = wifiOnly ? 0 : Self.refillBytes
+        guard lower < upper, let gap = pool.firstGap(file, in: lower..<upper, minimumLength: minimumLength) else { return nil }
+        let trigger = wifiOnly ? Self.refillBytes : min(Self.meteredWindow, max(block, (end-start)/4))
+        if gap.lowerBound > lower, gap.upperBound >= upper, upper < file.size, upper-gap.lowerBound < trigger {
+            return gap.lowerBound..<upper
+        }
         // Leave the final metadata probe independent of a large sequential read.
         let tail = (file.size-1) / block * block
         let limit = gap.upperBound == file.size && gap.lowerBound < tail ? tail : gap.upperBound
         forward = try startTransfer(gap.lowerBound..<limit, streams: true, wifiOnly: wifiOnly)
+        return nil
     }
 
     /// Keep one forward transfer. A distant decoder probe gets an independent small range on the same session.
@@ -582,10 +592,11 @@ final class MediaRanges: @unchecked Sendable {
             if speculative, let successorWindow {
                 let prefix = successorWindow.prefix()
                 let target = wide ? prefix : min(prefix, Self.openingPrefix)
-                if wide { try extendWindow(from: 0, to: target) }
-                if early && (target == 0 || (wanted.upperBound > target && base != tail)) {
-                    // A large tag or high bitrate can put the prepared PCM beyond the early allowance.
-                    // A manual Next reopens against every complete block already delivered.
+                let deferred = wide ? try extendWindow(from: 0, to: target) : nil
+                let waitingForBatch = base >= Self.openingPrefix && deferred?.contains(base) == true
+                if early && (target == 0 || (base != tail && (wanted.upperBound > target || waitingForBatch))) {
+                    // Let the rolling window batch continuation beyond the early opening. A manual Next
+                    // reopens against delivered blocks. At the natural join this reader can fetch on demand.
                     successorWindow.changed.wait()
                     continue
                 }

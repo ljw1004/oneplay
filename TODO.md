@@ -1,9 +1,5 @@
 # OnePlay TODO
 
-## Misc
-
-1. Check that we're using minimal power. This app basically does nothing -- just download packets, send it to audio. It should be using minimal battery. However I noticed that my phone was suspiciously warm after using it. I guess we should start by measuring it? Is that under Settings > Developer > Performance Trace > Power Profiler > and enable it? What next? What should I be measuring, and how? (Can I be measuring the power used by TestFlight install, or should I do a local build? Will the two be accounted for identically?)
-
 ## Google Drive support for Music
 
 We will support Google Drive (and later Dropbox) as a store of music.

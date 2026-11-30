@@ -1784,7 +1784,6 @@ private final class HeldDemoCatalog: URLProtocol {
         let earlyClear = try await page.evaluateJavaScript("window.earlyClear") as? Bool
         XCTAssertEqual(earlyClear, false, "No lookup, range, or local preparation step clears a visible spinner before playback")
         XCTAssertTrue(TestAudioCDN.fixture.withLock { $0.paths.contains { $0.hasPrefix("/D/") } })
-
     }
 
     func testMediaReadsURLAndVersionFromOneDriveItem() async throws {

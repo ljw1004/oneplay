@@ -31,7 +31,7 @@ Swift pairs an MSAL home account with its Graph drive ID. Startup reads that pai
 
 In the bundled app, tapping Test oauth expiry in Settings > Debug simulates MSAL requiring interaction. The native account rejects silent acquisition until interactive reconnect verifies the same drive, or the app process ends. The simulation preserves Keychain credentials and cached library data.
 
-Swift records auth and media-renewal diagnostics independently of the Debug switch. It atomically queues up to 200 sanitized events on the device, then signals the bundled page. The page pulls after its last rendered ID on a signal or foreground return. Each new page starts with an empty cursor and replays the retained window. Swift keeps the durable copy through delivery. The Logs button in Settings > Debug opens the panel, which exposes the last 200 Swift events separately from the 300 JS entries. Sign-out clears the native queue and the WebKit store.
+Swift keeps up to 200 native auth and recovery diagnostics for Settings > Debug > Logs, separately from the 300 JavaScript entries. Each page pulls after its last rendered ID and replays the visible window at opening. Sign-out drains playback and clears the native logs and WebKit store. App startup removes temporary playback journal files left by earlier builds.
 
 Sign-out records cleanup and the device theme before it yields. Startup completes pending cleanup before loading a page. The marker survives until playback, temporary files, the account's WebKit data and private Keychain credentials have been cleared. Indexed MP3 playback uses the signed target's range decoder. The Debug build provides listening checks from the currently playing OneDrive album.
 

@@ -247,12 +247,12 @@ enum NativeAccountError: Error { case missingRecording }
         seek.cancelAndDrain()
         // Even a far-off time estimate only admits 32 blocks of metered read-ahead for the current track.
         let ahead = try MediaRanges(location("window-metered-ahead", size: 128*65536), speculative: false, trace: { _ in })
-        try ahead.extendMeteredWindow(through: 100*65536)
+        try ahead.extendMeteredWindow(from: 0, through: 100*65536)
         let received = try ahead.read(0, 32*65536)
         precondition(received.count == 32*65536 && received.last == 31)
         ahead.cancelAndDrain()
         let successor = try MediaRanges(location("window-metered-ahead", size: 128*65536), speculative: true, trace: { _ in })
-        try successor.extendMeteredWindow(through: 100*65536)
+        try successor.extendMeteredWindow(from: 0, through: 100*65536)
         successor.cancelAndDrain()
         let b = Int64(MediaRanges.block)
         // Even when the trigger window is smaller than 1 MiB, a normal metered refill asks for
@@ -267,11 +267,40 @@ enum NativeAccountError: Error { case missingRecording }
             }
             if name == "cached" { refillPool.store(Data(repeating: 12, count: Int(b)), for: refill.file, at: end) }
             _ = try refill.read(start-4*b, 1)
-            try refill.extendMeteredWindow(through: start+4*b-1)
+            try refill.extendMeteredWindow(from: start-4*b+1, through: start+4*b-1)
             let part = try refill.read(start, Int(end-start))
             precondition(part.count == end-start && part.last == UInt8(end/b-1))
             refill.cancelAndDrain()
         }
+        // An unindexed MP3 can reread its header for duration. Once playback is past
+        // the first 2 MiB, header and final-block probes must leave the refill near PCM.
+        let audioPool = MediaPool()
+        let audioReader = try MediaRanges(location("window-refill-decoder", size: 128*b), pool: audioPool,
+                                          speculative: false, trace: { _ in })
+        let packet = Data([0xff, 0xfb, 0x90, 0x00]) + Data(repeating: 0, count: 413)
+        var mp3 = Data()
+        for _ in 0...Int(audioReader.file.size)/packet.count { mp3.append(packet) }
+        for offset in Array(stride(from: 0, to: 40*b, by: Int(b))) + [127*b] {
+            audioPool.store(mp3.subdata(in: Int(offset)..<Int(offset+b)), for: audioReader.file, at: offset)
+        }
+        let decoder = try MP3RangeDecoder(bytes: audioReader.file.size, tailBlockStart: audioReader.tailBlockStart,
+                                          read: audioReader.read)
+        precondition(decoder.audioReadEnd == nil && decoder.length.estimated)
+        for _ in 0..<40 where (decoder.audioReadEnd ?? 0) < 37*b {
+            _ = try decoder.decode(4*44_100)
+        }
+        let audioEnd = decoder.audioReadEnd ?? 0
+        precondition((37*b..<40*b).contains(audioEnd))
+        _ = try audioReader.read(0, 4612)
+        _ = try audioReader.read(127*b, 1)
+        let refillStart = decoder.audioReadEnd ?? 0
+        precondition(refillStart == audioEnd)
+        try audioReader.extendMeteredWindow(from: refillStart, through: 44*b)
+        let prefetched = try audioReader.read(40*b, Int(16*b))
+        precondition(prefetched.count == 16*b)
+        _ = try decoder.decode(4*44_100, at: 0)
+        precondition((decoder.audioReadEnd ?? 0) < audioEnd)
+        audioReader.cancelAndDrain()
         // Hold completion of a fully published opening. Its first continuation still waits
         // for the rolling Wi-Fi window to allow a full refill instead of issuing a tiny GET.
         let earlyWiFiPool = MediaPool(unmeteredWiFi: { true })
@@ -364,7 +393,8 @@ enum NativeAccountError: Error { case missingRecording }
         let partialPool = MediaPool()
         let partialWindow = MediaRanges.SuccessorWindow { MediaRanges.openingPrefix }
         let pending = try MediaRanges(location("window-next-cancel", size:earlySize), drive:"d", item:"next",
-                                      pool:partialPool, speculative:true, successorWindow: partialWindow, trace:{ _ in })
+                                      pool:partialPool, speculative:true, successorWindow: partialWindow,
+                                      trace:{ _ in })
         let finished = DispatchGroup()
         finished.enter()
         DispatchQueue.global().async {
@@ -429,8 +459,9 @@ enum NativeAccountError: Error { case missingRecording }
 }
 ''')
     binary = Path(temp)/'check'
+    app = root.parents[1]/'music/ios/App'
     subprocess.run(['swiftc','-D','DEBUG','-D','CELLULAR_PROBE','-D','RANGE_TRANSPORT_TEST',root/'App/MeteredSource.swift',
-                    root.parents[1]/'music/ios/App/MediaRanges.swift',source,'-o',binary],check=True)
+                    app/'MediaRanges.swift',app/'RangeDecoder.swift',source,'-o',binary],check=True)
     subprocess.run([binary, f'http://127.0.0.1:{server.server_port}'],check=True)
     assert requests[:4] == [('/initial','bytes=0-65535'),('/initial','bytes=0-65535'),
                         ('/renewed','bytes=65536-131071'),('/initial','bytes=131072-196607')], requests
@@ -462,6 +493,7 @@ enum NativeAccountError: Error { case missingRecording }
     assert [r for p, r in requests if p == '/window-metered-ahead'] == [f'bytes=0-{32*block-1}']
     for name, start, end in [('metered', 4, 20), ('cached', 4, 12), ('tail', 120, 127)]:
         assert [r for p, r in requests if p == '/window-refill-' + name] == [f'bytes={start*block}-{end*block-1}']
+    assert [r for p, r in requests if p == '/window-refill-decoder'] == [f'bytes={40*block}-{56*block-1}']
     assert [r for p, r in requests if p == '/window-refill-wifi'] == [f'bytes=0-{4*block-1}', f'bytes={4*block}-{20*block-1}']
     assert not stalled_fixture.is_set(), "Decoder failed to make progress before fixture timeout"
     server.shutdown()

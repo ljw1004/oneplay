@@ -15,7 +15,16 @@ final class NativeDiagnostics: @unchecked Sendable {
     private let system = Logger(subsystem: "me.unto.oneplay.music", category: "Diagnostics")
     @MainActor var onPending: (() -> Void)?
 
-    init(file: URL) { self.file = file }
+    init(file: URL) {
+        self.file = file
+        // Remove the temporary playback journal left by earlier builds.
+        let obsoleteJournal = file.deletingLastPathComponent().appendingPathComponent("NativeLogs", isDirectory: true)
+        DispatchQueue.global(qos: .utility).async { [system] in
+            do { try FileManager.default.removeItem(at: obsoleteJournal) }
+            catch CocoaError.fileNoSuchFile { }
+            catch { system.error("Could not remove temporary playback journal") }
+        }
+    }
 
     /// Persist before signaling. A missing or suspended page can pull the same events later.
     func record(_ message: String) {
@@ -48,7 +57,7 @@ final class NativeDiagnostics: @unchecked Sendable {
         try JSONEncoder().encode(entries).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
-    /// Account cleanup drains writers before removing their pending events.
+    /// Remove pending diagnostics when signing out.
     func clear() throws {
         try lock.withLock {
             do { try FileManager.default.removeItem(at: file) }

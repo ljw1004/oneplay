@@ -11,8 +11,15 @@ final class MP3RangeDecoder {
     private final class Source {
         let length: Int64
         let read: Read
+        let tailBlockStart: Int64
         var error: Error?
-        init(_ length: Int64, _ read: @escaping Read) { self.length = length; self.read = read }
+        var readingPCM = false
+        var audioReadEnd: Int64?
+        init(_ length: Int64, tailBlockStart: Int64, read: @escaping Read) {
+            self.length = length
+            self.tailBlockStart = tailBlockStart
+            self.read = read
+        }
     }
     private let source: Source
     private var audio: AudioFileID?
@@ -28,10 +35,13 @@ final class MP3RangeDecoder {
     private var pendingTail: AVAudioPCMBuffer?
     let format: AVAudioFormat
     var frames: Int64 { length.frames }
+    /// Observed compressed-audio progress since opening or the most recent seek.
+    var audioReadEnd: Int64? { source.audioReadEnd }
     private(set) var hasDeclaredTiming = false
 
-    init(bytes: Int64, knownLength: Length = .unknown, typeHint: AudioFileTypeID = kAudioFileMP3Type, read: @escaping Read) throws {
-        source = Source(bytes, read)
+    init(bytes: Int64, knownLength: Length = .unknown, typeHint: AudioFileTypeID = kAudioFileMP3Type,
+         tailBlockStart: Int64? = nil, read: @escaping Read) throws {
+        source = Source(bytes, tailBlockStart: tailBlockStart ?? bytes, read: read)
         guard let stereo = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2) else {
             throw PlaybackError("CD audio format unavailable")
         }
@@ -42,6 +52,11 @@ final class MP3RangeDecoder {
                 let n = min(Int64(requested), max(0, source.length - offset))
                 let data = try n > 0 ? source.read(offset, Int(n)) : Data()
                 guard data.count == n else { throw PlaybackError("Short range") }
+                // Only PCM reads advance the refill cursor. Header rereads cannot move it back,
+                // and a standalone probe of the final block cannot move it to EOF.
+                if source.readingPCM, n > 0, offset < source.tailBlockStart {
+                    source.audioReadEnd = max(source.audioReadEnd ?? 0, min(offset + n, source.tailBlockStart))
+                }
                 data.copyBytes(to: dest.assumingMemoryBound(to: UInt8.self), count: data.count)
                 actual.pointee = UInt32(data.count)
                 return noErr
@@ -141,11 +156,15 @@ final class MP3RangeDecoder {
                 throw PlaybackError("Invalid seek position")
             }
             try check(ExtAudioFileSeek(decoder!, frame))
+            source.audioReadEnd = nil
         }
         var n = UInt32(count)
         guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: n) else { throw PlaybackError("PCM allocation failed") }
         pcm.frameLength = n
-        try check(ExtAudioFileRead(decoder!, &n, pcm.mutableAudioBufferList))
+        source.readingPCM = true
+        let status = ExtAudioFileRead(decoder!, &n, pcm.mutableAudioBufferList)
+        source.readingPCM = false
+        try check(status)
         pcm.frameLength = n
         nextFrame = (position ?? nextFrame) + Int64(n)
         if length.estimated {

@@ -1562,12 +1562,12 @@ private final class PlaybackRun: @unchecked Sendable {
                                    case .success(let (incoming, _, _))? = prepared.result {
                                     try incoming?.extendWindow(from: 0, to: prefix)
                                 }
-                            } else {
+                            } else if let audioReadEnd = decoder.audioReadEnd {
                                 let duration = Double(decoder.frames) / Double(rate)
                                 let through = min(duration, Double(nextFrame) / Double(rate) + 45)
-                                let target = MP3RangeDecoder.seekByte(seconds: through, duration: duration,
-                                    size: currentBytes, header: pool.read(source.file, at: 0)).offset
-                                try source.extendMeteredWindow(through: target)
+                                let header = pool.read(source.file, at: 0)
+                                let target = MP3RangeDecoder.seekByte(seconds: through, duration: duration, size: currentBytes, header: header).offset
+                                try source.extendMeteredWindow(from: audioReadEnd, through: target)
                             }
                         }
                         chunk = try decode(decoder, from: nextFrame, seconds: 4)
@@ -1773,7 +1773,8 @@ private final class PlaybackRun: @unchecked Sendable {
         if warm { lock.withLock { _ = cachedStarts.insert(input) } }
         // Only a continuation whose admitted version matched above can inherit a proven duration.
         let knownLength = admitted == nil ? .unknown : lock.withLock { anchor.duration }
-        return (source, try MP3RangeDecoder(bytes: media.size, knownLength: knownLength, typeHint: hint, read: source.read))
+        return (source, try MP3RangeDecoder(bytes: media.size, knownLength: knownLength, typeHint: hint,
+                                            tailBlockStart: source.tailBlockStart, read: source.read))
     }
 
     private struct Chunk {

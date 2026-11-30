@@ -527,15 +527,18 @@ final class MediaRanges: @unchecked Sendable {
         return (active, response)
     }
 
-    /// Keep the earlier metered trigger so even a low-bitrate recording has time to refill.
-    func extendMeteredWindow(through target: Int64) throws {
+    /// The decoder's PCM byte cursor keeps metadata callbacks out of the refill window.
+    func extendMeteredWindow(from audioReadEnd: Int64, through target: Int64) throws {
         guard !speculative else { return }
         // Include the block containing the time estimate when the shared window rounds down.
         let cap: Int64 = 2 * 1_024 * 1_024
-        let distance = min(cap, target - lastReadEnd)
+        let distance = min(cap, target - audioReadEnd)
         let bytes = min(cap, max(Self.meteredWindow, distance + Int64(Self.block)))
-        try extendWindow(from: lastReadEnd, to: lastReadEnd + min(bytes, file.size - lastReadEnd), wifiOnly: false)
+        try extendWindow(from: audioReadEnd, to: audioReadEnd + min(bytes, file.size - audioReadEnd), wifiOnly: false)
     }
+
+    /// Keep the decoder's final-block probe independent of sequential read-ahead.
+    var tailBlockStart: Int64 { (file.size - 1) / Int64(Self.block) * Int64(Self.block) }
 
     /// Rolling forward transfers are shared with demand. Return a trailing gap only when waiting to batch it.
     @discardableResult
@@ -554,13 +557,14 @@ final class MediaRanges: @unchecked Sendable {
         let lower = start / block * block
         // Wi-Fi batches inside its wide window. Metered refills can extend beyond the trigger window.
         let minimumLength = wifiOnly ? 0 : Self.refillBytes
-        guard lower < upper, let gap = pool.firstGap(file, in: lower..<upper, minimumLength: minimumLength) else { return nil }
+        guard lower < upper,
+              let gap = pool.firstGap(file, in: lower..<upper, minimumLength: minimumLength) else { return nil }
         let trigger = wifiOnly ? Self.refillBytes : min(Self.meteredWindow, max(block, (end-start)/4))
         if gap.lowerBound > lower, gap.upperBound >= upper, upper < file.size, upper-gap.lowerBound < trigger {
             return gap.lowerBound..<upper
         }
         // Leave the final metadata probe independent of a large sequential read.
-        let tail = (file.size-1) / block * block
+        let tail = tailBlockStart
         let limit = gap.upperBound == file.size && gap.lowerBound < tail ? tail : gap.upperBound
         forward = try startTransfer(gap.lowerBound..<limit, streams: true, wifiOnly: wifiOnly)
         return nil
@@ -588,7 +592,7 @@ final class MediaRanges: @unchecked Sendable {
             let wide = pool.unmeteredWiFi()
             let earlyWiFi = early && wide
             let base = wanted.lowerBound
-            let tail = (file.size - 1) / Int64(Self.block) * Int64(Self.block)
+            let tail = tailBlockStart
             if speculative, let successorWindow {
                 let prefix = successorWindow.prefix()
                 let target = wide ? prefix : min(prefix, Self.openingPrefix)

@@ -839,7 +839,8 @@ private final class PlaybackRun: @unchecked Sendable {
     let startsAtEnd: Bool
     private var deadline: ContinuousClock.Instant?
     private var paused: Bool
-    private let resumeOrStop = DispatchSemaphore(value: 0)
+    // Only the playback worker waits here. Signals cover state changes between sampling and waiting.
+    private let playbackChanged = DispatchSemaphore(value: 0)
     // Ordinals in the catalog can repeat. Each successive decoder in this run gets its own input number.
     private var cachedStarts = Set<Int>()
     private var requiredInput = 0
@@ -1075,6 +1076,7 @@ private final class PlaybackRun: @unchecked Sendable {
         _ = renderedFrame()
         if started { node.pause() }
         paused = true
+        playbackChanged.signal()
         naturalStopID += 1
         signalChange(false)
     }
@@ -1144,12 +1146,13 @@ private final class PlaybackRun: @unchecked Sendable {
                 return ((next, .seconds(0), false, nil, .unknown, action == "previous" ? nil : admission(next.index), action == "next"), true, naturalStopID)
             case "pause", "play":
                 if terminal == nil {
-                    if paused && action == "play" {
-                        resumeOrStop.signal()
-                        preparingWindow?.changed.signal()
+                    let willPause = action == "pause"
+                    if paused != willPause {
+                        playbackChanged.signal()
+                        if !willPause { preparingWindow?.changed.signal() }
                     }
-                    if action == "pause" { _ = renderedFrame() }
-                    paused = action == "pause"
+                    if willPause { _ = renderedFrame() }
+                    paused = willPause
                     if started {
                         if paused { node.pause() } else if !node.isPlaying { try node.playAudio() }
                     }
@@ -1195,7 +1198,7 @@ private final class PlaybackRun: @unchecked Sendable {
     private func cancelLocked() {
         guard !cancelled else { return }
         cancelled = true
-        resumeOrStop.signal()
+        playbackChanged.signal()
         preparingWindow?.changed.signal()
         sources.forEach { $0.cancel() }
         if started { _ = renderedFrame(); node.stop() }
@@ -1270,14 +1273,27 @@ private final class PlaybackRun: @unchecked Sendable {
         return playerTime.sampleTime
     }
 
+    /// Wait toward the render target. Recheck the clock after every wake because output can pause or stop.
     private func wait(until target: Int64) throws {
         var stoppedSince: ContinuousClock.Instant?
-        while lock.withLock({ renderedFrame() < target }) {
-            try checkCancellation()
+        while true {
+            let (remaining, isPaused) = try lock.withLock {
+                if cancelled { throw CancellationError() }
+                return (target - renderedFrame(), paused)
+            }
+            guard remaining > 0 else { return }
+            if isPaused {
+                stoppedSince = nil
+                playbackChanged.wait()
+                continue
+            }
             try checkOutput(&stoppedSince)
-            Thread.sleep(forTimeInterval: 0.012)
+            // Cap the sleep to detect a graph failure even when its notification never arrives.
+            // Keep the old sampling interval close to a boundary, where the clock moves in quanta.
+            let untilFrame = Double(remaining) / Double(rate)
+            let delay = stoppedSince == nil ? min(1, max(0.012, untilFrame)) : 0.1
+            _ = playbackChanged.wait(timeout: .now() + delay)
         }
-        try checkCancellation()
     }
 
     /// The graph may stop before iOS delivers its lifecycle notification. Bound the wait
@@ -1412,7 +1428,7 @@ private final class PlaybackRun: @unchecked Sendable {
 
     /// Defer decoding a paused seek until Play. Replacing or stopping the run also releases this wait.
     private func waitWhilePaused() throws {
-        while lock.withLock({ paused && !cancelled }) { resumeOrStop.wait() }
+        while lock.withLock({ paused && !cancelled }) { playbackChanged.wait() }
         try checkCancellation()
     }
 

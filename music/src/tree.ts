@@ -1255,6 +1255,8 @@ export function createTree(
         if (!event.ctrlKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) recordListInput(!!expandedFooter());
     }, {passive: true});
     let pan: {
+        listeners: AbortController;
+        folder: FolderPath | undefined;
         start: Touch;
         expanded: boolean;
         browsing: boolean;
@@ -1263,53 +1265,87 @@ export function createTree(
         distance: number;
         velocity: number;
     } | undefined;
-    childrenEl.addEventListener('touchstart', event => {
-        const start = event.touches.length === 1 ? event.touches[0] : undefined;
-        pan = start && {
-            start, expanded: !!expandedFooter(), browsing: false,
-            y: start.clientY, time: event.timeStamp, distance: 0, velocity: 0,
-        };
-    }, {passive: true});
-    childrenEl.addEventListener('touchmove', event => {
-        const touch = event.touches.length === 1 ? event.touches[0] : undefined;
-        if (!pan || touch?.identifier !== pan.start.identifier) {
-            pan = undefined;
+    /** Short or sideways movement stays a list adjustment, even beside the fade. */
+    function isDeliberateDownwardDrag(start: Touch, touch: Touch): boolean {
+        const downward = touch.clientY - start.clientY;
+        return downward >= 30 && downward > Math.abs(touch.clientX - start.clientX);
+    }
+    /** Only the same visible folder may act on a touch retained across a redraw. */
+    function stillShowsTouchFolder(folder: FolderPath | undefined): boolean {
+        return !container.hidden && !container.inert
+            && (previousPath === folder || (!!previousPath && !!folder && pathEquals(previousPath, folder)));
+    }
+    /** Release the original event target, which may already be detached from the tree. */
+    function retireListTouch(): void {
+        pan?.listeners.abort();
+        pan = undefined;
+    }
+    /** Record input and close immediately when a deliberate drag reaches the fade. */
+    function trackListTouchAndCollapse(event: Event): void {
+        const {touches, timeStamp} = event as TouchEvent;
+        const touch = touches.length === 1 ? touches[0] : undefined;
+        if (!pan || touch?.identifier !== pan.start.identifier || !stillShowsTouchFolder(pan.folder)) {
+            retireListTouch();
             return;
         }
         const distanceSinceSample = touch.clientY - pan.y;
         // A duplicate coordinate near lift carries no new speed information.
         if (Math.abs(distanceSinceSample) >= 1) {
-            const elapsed = event.timeStamp - pan.time;
+            const elapsed = timeStamp - pan.time;
             pan.distance = distanceSinceSample;
             pan.velocity = elapsed > 0 && elapsed <= 80 ? distanceSinceSample / elapsed : 0;
             pan.y = touch.clientY;
-            pan.time = event.timeStamp;
+            pan.time = timeStamp;
         }
         const distance = Math.abs(touch.clientY - pan.start.clientY);
-        if (pan.browsing || distance < (pan.expanded ? 2 : 8)
-            || distance <= Math.abs(touch.clientX - pan.start.clientX)) return;
-        pan.browsing = true;
-        recordListInput(pan.expanded);
-    }, {passive: true});
-    childrenEl.addEventListener('touchend', event => {
+        if (!pan.browsing && distance >= (pan.expanded ? 2 : 8)
+            && distance > Math.abs(touch.clientX - pan.start.clientX)) {
+            pan.browsing = true;
+            recordListInput(pan.expanded);
+        }
+        if (!pan.expanded || distanceSinceSample <= 0 || !isDeliberateDownwardDrag(pan.start, touch)) return;
+        const {fadeTop} = visibleListBounds();
+        // Actual contact with the fade is decisive even during a slow drag.
+        if (fadeTop !== undefined && touch.clientY >= fadeTop) {
+            retireListTouch();
+            view.onBrowse();
+        }
+    }
+    /** End the contact and use momentum if the finger lifted short of the fade. */
+    function finishListTouchAndMaybeCollapse(event: Event): void {
+        const {changedTouches, touches, timeStamp} = event as TouchEvent;
         const ended = pan;
-        pan = undefined;
-        const touch = event.changedTouches[0];
-        if (!ended?.expanded || touch?.identifier !== ended.start.identifier || event.touches.length) return;
-        const downward = touch.clientY - ended.start.clientY;
-        if (downward < 30 || downward <= Math.abs(touch.clientX - ended.start.clientX)
+        retireListTouch();
+        const touch = changedTouches[0];
+        if (!ended?.expanded || touch?.identifier !== ended.start.identifier || touches.length
+            || !stillShowsTouchFolder(ended.folder)) return;
+        if (!isDeliberateDownwardDrag(ended.start, touch)
             || touch.clientY < ended.y - 1 || ended.distance < 0) return;
         const {fadeTop} = visibleListBounds();
         if (fadeTop === undefined) return;
         // Estimate stopping distance with constant deceleration in CSS px/ms².
         // Bound the extra reach and discard momentum after a pause.
-        const velocity = event.timeStamp - ended.time <= 80 ? ended.velocity : 0;
+        const velocity = timeStamp - ended.time <= 80 ? ended.velocity : 0;
         const deceleration = 0.012;
         const coastingDistance = Math.min(60, velocity ** 2 / (2 * deceleration));
         if (touch.clientY + coastingDistance >= fadeTop) view.onBrowse();
+    }
+    childrenEl.addEventListener('touchstart', event => {
+        retireListTouch();
+        if (event.touches.length !== 1) return;
+        const start = event.touches[0];
+        const listeners = new AbortController();
+        pan = {
+            listeners, folder: previousPath, start, expanded: !!expandedFooter(), browsing: false,
+            y: start.clientY, time: event.timeStamp, distance: 0, velocity: 0,
+        };
+        // Touch events keep the original target even when a redraw replaces its row.
+        const options = {passive: true, signal: listeners.signal};
+        start.target.addEventListener('touchmove', trackListTouchAndCollapse, options);
+        start.target.addEventListener('touchend', finishListTouchAndMaybeCollapse, options);
+        start.target.addEventListener('touchcancel', retireListTouch, options);
     }, {passive: true});
-    childrenEl.addEventListener('touchcancel', () => { pan = undefined; }, {passive: true});
-    document.addEventListener('visibilitychange', () => { pan = undefined; });
+    document.addEventListener('visibilitychange', retireListTouch);
     childrenEl.addEventListener('keydown', event => {
         if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
         if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)

@@ -114,7 +114,7 @@ module.exports = {
         await staysOpen([[-12, 0], [1, 15]]);
         await staysOpen([[-12, 0], [-65, 20]]);
         await staysOpen([[-130, 0], [-95, 20], [-70, 30]]);
-        await staysOpen([[-100, 0], [5, 20], [2, 150]]);
+        await staysOpen([[-100, 0], [-8, 20], [-12, 150]]);
         await staysOpen(fastNearFade, 110);
         await staysOpen(fastNearFade, 0, 'touchcancel');
         assert.equal(await pan([...fastNearFade, [-20, 45]]), true, 'A duplicate sample still closes on release');
@@ -132,17 +132,35 @@ module.exports = {
         // Deliver a real pan through the row and let native scrolling start before release.
         const touch = await page.context().newCDPSession(page);
         await touch.send('Emulation.setTouchEmulationEnabled', {enabled: true});
-        const fadeTop = (await measure(rows.nth(34))).fadeTop;
-        const start = Date.now() / 1000;
-        for (const [i, [offset, time]] of fastNearFade.entries()) {
-            await touch.send('Input.dispatchTouchEvent', {type: i ? 'touchMove' : 'touchStart',
-                touchPoints: [{x: 140, y: Math.round(fadeTop + offset)}], timestamp: start + time / 1000});
-        }
-        assert.equal(await grip.getAttribute('aria-expanded'), 'true');
-        await touch.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: [], timestamp: start + 0.04});
+        const trustedDrag = async (samples, expandedBeforeLift, redraw = false) => {
+            const fadeTop = (await measure(rows.nth(34))).fadeTop;
+            const firstY = Math.round(fadeTop + samples[0][0]);
+            const originalRow = redraw ? await page.evaluateHandle(y => document.elementFromPoint(140, y)?.closest('.tree-row'), firstY) : undefined;
+            const start = Date.now() / 1000;
+            for (const [i, [offset, time]] of samples.entries()) {
+                await touch.send('Input.dispatchTouchEvent', {type: i ? 'touchMove' : 'touchStart',
+                    touchPoints: [{x: 140, y: Math.round(fadeTop + offset)}], timestamp: start + time / 1000});
+                if (i === 1 && originalRow) {
+                    await originalRow.evaluate(row => {
+                        if (!row?.isConnected) throw new Error('The held row should still be present before redraw');
+                        window._testTree.render();
+                        if (row.isConnected) throw new Error('Redraw should replace the held row');
+                    });
+                    await originalRow.dispose();
+                }
+            }
+            if (expandedBeforeLift) assert.equal(await grip.getAttribute('aria-expanded'), 'true');
+            else await page.waitForFunction(() => document.querySelector('.footer-gripper').getAttribute('aria-expanded') === 'false');
+            await touch.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: [],
+                timestamp: start + (samples.at(-1)[1] + 5) / 1000});
+            await layout(false);
+        };
+        await trustedDrag(fastNearFade, true);
+        await grip.click();
+        await layout(true);
+        await trustedDrag([[-65, 0], [-42, 130], [-20, 250], [8, 400]], false, true);
         await touch.send('Emulation.setTouchEmulationEnabled', {enabled: false});
         await touch.detach();
-        await layout(false);
         await nearBottom(rows.nth(34));
         await play.focus();
         await grip.evaluate(button => button.click());

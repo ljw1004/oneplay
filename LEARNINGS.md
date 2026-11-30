@@ -138,6 +138,7 @@
 - **iOS Safari can cache HTML aggressively; cache-busting and SW strategy must account for it.**
 - **Long-press suppression on iOS needs layered defenses (CSS + JS fallback).**
 - **Always handle `pointercancel` in gesture trackers.** System gestures frequently trigger it.
+- A touch stream can keep targeting a row after a redraw detaches it. When a gesture must survive a redraw, listen on the original touch target and remove the listeners when the contact ends or is cancelled.
 - **Respect safe-area/home-indicator interaction zones for bottom gestures.**
 - **Keep touch targets at least 44x44 CSS px.**
 

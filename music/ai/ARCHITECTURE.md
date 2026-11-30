@@ -311,11 +311,12 @@ drawer owns both booleans and only manual open and close gestures change
 `autoExpand`. A restored target uses the saved layout without a reveal. A
 foreground Play uses the latest drawer action revision after the player admits
 its target and publishes the playing marker. Navigation, compact-list browsing,
-and a deliberate downward release aimed at the expanded drawer invalidate
-pending openings. The tree owns the fade bounds and uses passive touch samples
-to project the release. Other list input leaves the open drawer in place and
-supersedes a pending marker reveal. A confirmed natural stop collapses
-it without invalidating an in-flight selection of another recording.
+and a deliberate downward drag reaching the expanded drawer invalidate pending
+openings. The tree owns the fade bounds. Passive touch samples detect a crossing
+during the drag or project one at release. The original touch target owns those
+events through a redraw of the same folder. Other list input leaves the open
+drawer in place and supersedes a pending marker reveal. A confirmed natural stop
+collapses it without invalidating an in-flight selection of another recording.
 
 The native render lock records the latest natural stop and hands its ID to
 the next run. Swift captures the session, target revision and stop ID at

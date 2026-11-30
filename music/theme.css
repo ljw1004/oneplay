@@ -56,7 +56,7 @@
             --bg-modal-list-active: #f0f0f0;
             --footer-edge-highlight: rgba(255,255,255,0.35);
             --footer-edge-shadow: rgba(0,0,0,0.3);
-            --player-cast-shadow: rgba(0,0,0,0.32);
+            --player-cast-shadow: rgba(0,0,0,0.12);
             
             --font-weight-bold: 600;
         }
@@ -114,6 +114,6 @@
             --bg-modal-list-active: #3a3a3c;
             --footer-edge-highlight: rgba(255,255,255,0.03);
             --footer-edge-shadow: rgba(0,0,0,0.25);
-            --player-cast-shadow: rgba(0,0,0,0.58);
+            --player-cast-shadow: rgba(0,0,0,0.22);
             --font-weight-bold: 700;
         }

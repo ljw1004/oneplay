@@ -8,6 +8,7 @@
 
 const CACHE_VERSION = '__DEPLOY_COUNTER__';
 const CACHE_NAME = 'oneplay-music-' + CACHE_VERSION;
+const INFO_PAGE_PATHS = ['./privacy.html', './support.html'].map(url => new URL(url, self.location.href).pathname);
 
 /** App shell assets to cache on install. Explicit list — no globs.
  *  Excludes source maps (.js.map) and test artifacts. */
@@ -75,13 +76,14 @@ self.addEventListener('activate', (event) => {
 });
 
 // Fetch: cache-first for app shell, passthrough for everything else.
-// Navigations always return cached index.html (handles OAuth ?code= redirects,
-// query params, deep links).
+// App navigations return cached index.html, including OAuth redirects and deep links.
 self.addEventListener('fetch', (event) => {
     if (event.request.method !== 'GET') return;
 
     if (event.request.mode === 'navigate') {
-        // All navigations serve the cached index.html (single-page app).
+        // Information pages are standalone documents inside the worker's scope.
+        if (INFO_PAGE_PATHS.includes(new URL(event.request.url).pathname)) return;
+
         // Clone the cached response to strip any redirect status — a redirected
         // response used for a navigate request whose redirect mode isn't "follow"
         // causes a network error in some browsers/serve configurations.

@@ -32,12 +32,13 @@ module.exports = {
             ['Privacy policy', 'privacy.html', 'OnePlay Music - Privacy Policy'],
             ['Support', 'support.html', 'OnePlay Music - Support'],
         ]) {
+            const link = page.getByRole('navigation', {name:'Help and privacy'}).getByRole('link', {name:label, exact:true});
+            assert.equal(await link.evaluate(el => el.href), new URL(path, url).href);
             const [popup] = await Promise.all([
                 page.waitForEvent('popup'),
-                page.getByRole('navigation', {name:'Help and privacy'}).getByRole('link', {name:label, exact:true}).click(),
+                link.click(),
             ]);
             await popup.getByRole('heading', {name:heading, exact:true}).waitFor();
-            assert.equal(popup.url(), 'https://unto.me/oneplay/' + path);
             assert.equal(await popup.evaluate(() => window.opener), null);
             assert.equal(page.url(), url);
             assert(await explore(page).isVisible());

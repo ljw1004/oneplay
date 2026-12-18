@@ -30,9 +30,15 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
-        let player = (window?.rootViewController as? LibraryController)?.player
-        player?.handleOutputChange(.parkPaused)
-        player?.checkpoint()
+        let library = window?.rootViewController as? LibraryController
+        library?.recordSceneTransition("Scene entered background")
+        library?.player?.handleOutputChange(.parkPaused)
+        library?.player?.checkpoint()
+    }
+
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        let library = window?.rootViewController as? LibraryController
+        library?.recordSceneTransition("Scene entering foreground")
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {

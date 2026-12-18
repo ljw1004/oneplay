@@ -147,7 +147,6 @@ let restoredTime: number | undefined;
 let favoriteCustomizeToastShownInSession = false;
 let activeToastEl: HTMLElement | undefined;
 let activeToastTimer: ReturnType<typeof setTimeout> | undefined;
-let appResumeLogArmed = false;
 // Pulls require a successful first tree install or a completed local cache miss.
 // A partial installation closes admission again until explicit document retry.
 let localBootstrapComplete = false;
@@ -1530,17 +1529,20 @@ async function startupInner(): Promise<void> {
         browserAuth.reconcileEvidenceFromNavigator('window:online');
         sync.requestPullFromOneDrive('online').catch(logCatch('online pull'));
     });
-    // Backstop: visibilitychange catches missed online events (PWA/iOS)
+    // Backstop: visibilitychange catches missed online events (PWA/iOS).
+    // The page can be hidden without iOS suspending the app.
+    let hiddenAt: number | undefined;
     document.addEventListener('visibilitychange', () => {
+        if (workspace !== 'personal') return;
         if (document.visibilityState === 'hidden') {
-            appResumeLogArmed = true;
+            hiddenAt = Date.now();
+            log(`====== APP HIDDEN v${DEPLOY_COUNTER} ========`);
             return;
         }
         if (document.visibilityState === 'visible') {
-            if (workspace !== 'personal') return;
-            if (appResumeLogArmed) {
-                log(`====== APP RESUME v${DEPLOY_COUNTER} ========`);
-                appResumeLogArmed = false;
+            if (hiddenAt !== undefined) {
+                log(`====== APP RESUME v${DEPLOY_COUNTER} hiddenMs=${Date.now() - hiddenAt} ========`);
+                hiddenAt = undefined;
             }
             const before = auth.getEvidence();
             const after = browserAuth?.reconcileEvidenceFromNavigator('document:visibilitychange');

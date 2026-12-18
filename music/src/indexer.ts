@@ -18,6 +18,7 @@ import type { Result } from './provider.js';
 // ---------------------------------------------------------------------------
 
 export const SCHEMA_VERSION = 1;
+const BATCH_TIMEOUT_MS = 45_000;
 type Visibility = EventTarget & { readonly hidden: boolean };
 type ContentFollow = (location: string, signal: AbortSignal) => Promise<Response>;
 /** A deadline belongs to the whole batch. HTTP 504 still gets ordinary build retries. */
@@ -367,18 +368,34 @@ async function buildIndexSingleAttempt(
     /** Each exchange owns its visibility observation. Backoff consumes the
      * same finite budget whether a 503 came from Graph or the transport. */
     async function sendBatch(requests: BatchRequest[]): Promise<Result<BatchResponse[], IndexFailure>> {
-        let deadline = AbortSignal.timeout(45_000);
+        let startedAt = Date.now();
+        let deadline = AbortSignal.timeout(BATCH_TIMEOUT_MS);
+        let replay = false;
         const writes = requests.some(r => r.method === 'PUT');
         let throttles = 0;
+
+        /** Wall time includes suspension. Only the signal determines expiry. */
+        function logBatchTiming(event: string): void {
+            const elapsedMs = Date.now() - startedAt;
+            log(`index: ${event} elapsedMs=${elapsedMs} wallRemainingMs=${Math.max(0, BATCH_TIMEOUT_MS - elapsedMs)} deadlineAborted=${deadline.aborted}`);
+        }
+
         while (true) {
             if (cancel?.aborted) return cancelled;
-            if (deadline.aborted) return expired;
+            if (deadline.aborted) {
+                logBatchTiming('batch timeout phase=before-dispatch');
+                return expired;
+            }
             const signal = cancel ? AbortSignal.any([cancel, deadline]) : deadline;
             let interrupted = visibility?.hidden;
             const recordHide = () => { if (visibility?.hidden) interrupted = true; };
             visibility?.addEventListener('visibilitychange', recordHide);
             let result: Result<BatchResponse[], IndexFailure>;
             try {
+                if (replay) {
+                    log(`index: dispatching interrupted batch retry deadlineMs=${BATCH_TIMEOUT_MS}`);
+                    replay = false;
+                }
                 result = await exchange(requests, writes ? deadline : signal);
             } catch (error) {
                 if (cancel?.aborted) return cancelled;
@@ -396,15 +413,26 @@ async function buildIndexSingleAttempt(
             if (throttled && ++throttles >= 3) return result;
             const resume = interrupted && (failure.kind === 'unreadable' || failure.kind === 'deadline'
                 || (failure.kind === 'http' && failure.status === 504) || (throttled && failure.status === 503));
-            if (resume) log('index: interrupted batch, retrying when visible');
+            if (resume) {
+                const status = 'status' in failure ? ` status=${failure.status}` : '';
+                const backoff = throttled ? ` backoffMs=${failure.delay}` : '';
+                logBatchTiming(`interrupted batch kind=${failure.kind}${status}${backoff} hidden=${visibility?.hidden}`);
+            } else if (failure.kind === 'deadline') {
+                logBatchTiming('batch timeout phase=exchange');
+            }
             if (throttled) {
-                await waitForMsWithAbort(Math.min(failure.delay, 45_000), signal).catch(() => {});
+                await waitForMsWithAbort(Math.min(failure.delay, BATCH_TIMEOUT_MS), signal).catch(() => {});
                 if (cancel?.aborted) return cancelled;
-                if (deadline.aborted || failure.delay > 45_000) return expired;
+                if (deadline.aborted || failure.delay > BATCH_TIMEOUT_MS) {
+                    logBatchTiming(`batch timeout phase=backoff status=${failure.status} backoffMs=${failure.delay}`);
+                    return expired;
+                }
             }
             if (resume && visibility) {
                 await waitUntilVisible(visibility, cancel);
-                deadline = AbortSignal.timeout(45_000);
+                startedAt = Date.now();
+                deadline = AbortSignal.timeout(BATCH_TIMEOUT_MS);
+                replay = true;
             } else if (!throttled) return result;
         }
     }

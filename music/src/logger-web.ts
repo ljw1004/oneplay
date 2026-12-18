@@ -142,6 +142,6 @@ export function initWebLogger(): (entries: NativeLogEntry[]) => void {
         const section = document.getElementById('native-log')!;
         section.hidden = false;
         section.querySelector('div')!.textContent = nativeEntries.slice().reverse()
-            .map(e => `[${new Date(e.at).toLocaleString()}] ${e.message}`).join('\n');
+            .map(e => `[${timestamp(new Date(e.at))}] ${e.message}`).join('\n');
     };
 }

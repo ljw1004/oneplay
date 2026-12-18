@@ -326,9 +326,15 @@ import WebKit
         return .success(())
     }
 
-    /// Best effort. JS also pulls on startup, so a suspended or replaced page can miss this signal.
+    /// Scene callbacks can arrive while WebKit is suspended. Keep their native timestamps.
+    func recordSceneTransition(_ message: String) {
+        account?.diagnostics.record(message)
+    }
+
+    /// Startup and sceneDidBecomeActive pull persisted entries without waking a background page.
     func signalPendingDiagnostics() {
-        guard let page = webView, page.url == BundledShell.page else { return }
+        guard UIApplication.shared.applicationState != .background,
+              let page = webView, page.url == BundledShell.page else { return }
         page.evaluateJavaScript("window.dispatchEvent(new Event('oneplay-diagnostics'))", completionHandler: nil)
     }
 

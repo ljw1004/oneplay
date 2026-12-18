@@ -472,6 +472,24 @@ it('deadline during ordinary backoff stops immediately even if visibility change
     assert.equal(calls, 1);
 });
 
+it('logs an interrupted 503 whose original deadline expires before replay', async t => {
+    const messages: string[] = [];
+    t.mock.method(console, 'log', (message: string) => messages.push(message));
+    const deadline = new AbortController();
+    t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+    const view = new TestVisibility();
+    const fetch: AuthFetch = async () => {
+        view.setHidden(true);
+        view.setHidden(false);
+        setImmediate(() => deadline.abort());
+        return new Response(null, {status: 503});
+    };
+    assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', undefined, undefined, view)).kind, 'deadline');
+    assert.equal(messages.length, 2);
+    assert.match(messages[0], /interrupted batch kind=throttled status=503 backoffMs=10000 hidden=false .*deadlineAborted=false/);
+    assert.match(messages[1], /batch timeout phase=backoff status=503 backoffMs=10000 elapsedMs=\d+ wallRemainingMs=\d+ deadlineAborted=true/);
+});
+
 it('nested interrupted 503 honors backoff and the three-exchange limit', async t => {
     const view = new TestVisibility();
     const delays: number[] = [];

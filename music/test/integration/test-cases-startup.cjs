@@ -221,9 +221,18 @@ module.exports = {
         await page.evaluate(() => window.releaseListing());
         await page.waitForFunction(() => window.__ONEPLAY_MUSIC_LOGS.some(x => x.message.includes("interrupted batch")));
         assert(await page.evaluate(() => window.batches === 2), "No retry while hidden");
+        await page.clock.fastForward(2_000);
         await page.evaluate(() => window.changeVisibility(false));
         await page.clock.fastForward(11_000); // A synthetic 503 observes the same delay as a Graph 503.
         await page.waitForFunction(() => window.releaseWrite);
+        const diagnostics = await page.evaluate(() => window.__ONEPLAY_MUSIC_LOGS.map(x => x.message)
+            .filter(m => /APP HIDDEN|APP RESUME|interrupted batch|batch timeout/.test(m)));
+        assert(diagnostics.length === 6 && diagnostics.slice(0, 2).every(m => m.includes("batch timeout phase=before-dispatch"))
+            && diagnostics[2].includes("APP HIDDEN")
+            && /interrupted batch kind=throttled status=503 backoffMs=10000 hidden=true .*deadlineAborted=false/.test(diagnostics[3])
+            && diagnostics[4].includes("APP RESUME") && Number(/hiddenMs=(\d+)/.exec(diagnostics[4])?.[1]) >= 2000
+            && diagnostics[5].includes("dispatching interrupted batch retry deadlineMs=45000"),
+            "Expected two timeouts, hide, interruption, resume and fresh dispatch: " + diagnostics.join("\n"));
         await closeSettingsPage(page);
         await openSettingsPage(page);
         assert((await line.innerText()).includes("Shared Music: 100%") && await refresh.isDisabled(),

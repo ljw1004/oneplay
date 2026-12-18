@@ -60,10 +60,9 @@ describe('shares:addFromUrl', () => {
             return { status: 404 };
         }), () => {});
 
-        await assert.rejects(
-            () => shares.addFromUrl('https://example.com/share'),
-            /Access denied/,
-        );
+        const result = await shares.addFromUrl('https://example.com/share');
+        assert(!result.ok);
+        assert.match(result.error, /Access denied/);
     });
 
     it('adds valid folder share', async () => {
@@ -85,7 +84,9 @@ describe('shares:addFromUrl', () => {
             return { status: 404 };
         }), () => {});
 
-        const record = await shares.addFromUrl('https://example.com/share');
+        const result = await shares.addFromUrl('https://example.com/share');
+        assert(result.ok);
+        const record = result.value;
         assert.equal(record.shareId, 'sid-1');
         assert.equal(record.driveId, 'drive-1');
         assert.equal(record.rootItemId, 'root-item-1');
@@ -109,11 +110,11 @@ describe('shares:addFromUrl', () => {
         const shares = createShares({
             ...makeDeps(() => ({ status: 404 })),
             oneDrive,
-            documents: { ...oneDrive.documents, async write() { effects.push('upload'); } },
+            documents: { ...oneDrive.documents, async write() { effects.push('upload'); return {ok: true, value: undefined}; } },
             async dbPut() { effects.push('save'); },
             beginSourceProbe: () => async () => { effects.push('proof'); return true; },
         }, () => effects.push('publish'));
-        await assert.rejects(shares.addFromUrl('https://example.com/share', controller.signal), { name: 'AbortError' });
+        assert.equal((await shares.addFromUrl('https://example.com/share', controller.signal)).ok, false);
         assert.deepEqual(shares.getAll(), []);
         assert.deepEqual(effects, []);
     });
@@ -138,10 +139,9 @@ describe('shares:addFromUrl', () => {
         }), () => {});
 
         await shares.addFromUrl('https://example.com/share');
-        await assert.rejects(
-            () => shares.addFromUrl('https://example.com/share'),
-            /already connected/,
-        );
+        const result = await shares.addFromUrl('https://example.com/share');
+        assert(!result.ok);
+        assert.match(result.error, /already connected/);
     });
 
     it('rejects non-folder share', async () => {
@@ -162,10 +162,9 @@ describe('shares:addFromUrl', () => {
             return { status: 404 };
         }), () => {});
 
-        await assert.rejects(
-            () => shares.addFromUrl('https://example.com/file-share'),
-            /Only folder shares are supported/,
-        );
+        const result = await shares.addFromUrl('https://example.com/file-share');
+        assert(!result.ok);
+        assert.match(result.error, /Only folder shares are supported/);
     });
 
     it('requires special/music for whole-drive share', async () => {
@@ -191,10 +190,9 @@ describe('shares:addFromUrl', () => {
             return { status: 404 };
         }), () => {});
 
-        await assert.rejects(
-            () => shares.addFromUrl('https://example.com/root-share'),
-            /forbidden/,
-        );
+        const result = await shares.addFromUrl('https://example.com/root-share');
+        assert(!result.ok);
+        assert.match(result.error, /forbidden/);
     });
 });
 
@@ -223,14 +221,16 @@ it('verifies the resolved share on reconnect and withdraws it before local cache
         async onDisconnect(remaining, root) { disconnected.push([remaining, root]); },
     }, () => {});
     const original = await shares.addFromUrl('https://example.test/s');
+    assert(original.ok);
     pendingSave = new Promise(resolve => { finishSave = resolve; });
-    const removing = shares.remove(original.id);
+    const removing = shares.remove(original.value.id);
     assert.deepEqual(disconnected, [[[], 'share:same']]);
     assert.equal(shares.getAll().length, 0);
     finishSave();
     await removing;
     const replacement = await shares.addFromUrl('https://example.test/s');
-    assert.notEqual(replacement.id, original.id);
+    assert(replacement.ok);
+    assert.notEqual(replacement.value.id, original.value.id);
     assert.deepEqual(grants, ['verified item', 'verified item']);
 });
 

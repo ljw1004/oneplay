@@ -77,13 +77,13 @@ final class CellularRun: @unchecked Sendable {
 
     /// Source registration and cancellation share one lock so a late preparation cannot escape Stop.
     private func open(_ media: RemoteMP3, _ item: Int, speculative: Bool) throws -> (MeteredSource, MP3RangeDecoder) {
-        let source = try MeteredSource(media, number: item, speculative: speculative, trace: trace)
+        guard let source = MeteredSource(media, number: item, speculative: speculative, trace: trace) else { throw ProbeError("Invalid fixture") }
         try lock.withLock {
             if cancelled { throw CancellationError() }
             sources.append(source)
         }
         trace("prepare item=\(item) name=\(media.name) speculative=\(speculative)")
-        return (source, try MP3RangeDecoder(bytes: media.bytes, read: source.read))
+        return (source, try MP3RangeDecoder.open(bytes: media.bytes, read: source.read).get())
     }
 
     private var clock: Int64 {
@@ -179,7 +179,7 @@ final class CellularRun: @unchecked Sendable {
         let firstStart = album ? 0 : max(0,first.frames-Int64(16*rate))
         lock.withLock { title = tracks[queue[0]].name; fileOffset = Double(firstStart)/Double(rate) }
         var readPosition = firstStart
-        var pending = try decoder.decode(album ? 4*rate : Int(first.frames-firstStart), at: firstStart)
+        var pending = try decoder.decode(album ? 4*rate : Int(first.frames-firstStart), at: firstStart).get()
         readPosition += Int64(pending.frameLength)
         if firstStart == 0 && !decoder.hasDeclaredTiming {
             let head = quiet(pending, tail: false)
@@ -207,7 +207,7 @@ final class CellularRun: @unchecked Sendable {
                 let remaining = end-readPosition
                 // Keep at least a full silence window in the final chunk.
                 let count = remaining <= Int64(5*rate) ? Int(remaining) : 4*rate
-                pending = try decoder.decode(count)
+                pending = try decoder.decode(count).get()
                 guard pending.frameLength > 0 else { throw ProbeError("Unexpected decoder EOF") }
                 readPosition += Int64(pending.frameLength)
             }
@@ -234,17 +234,13 @@ final class CellularRun: @unchecked Sendable {
                 }
             }
             if mode == "cancel" && item == 0 {
-                let long = try MeteredSource(tracks[10], number: 99, speculative: true, trace: trace)
+                guard let long = MeteredSource(tracks[10], number: 99, speculative: true, trace: trace) else { throw ProbeError("Invalid fixture") }
                 lock.withLock { sources.append(long); longPreparation = long }
                 // Script the same Skip action as the screen once real data has reached the delegate.
                 long.onFirstBlockData = { [weak self] in self?.skipLongPreparation() }
-                do {
-                    let d = try MP3RangeDecoder(bytes: long.media.bytes, read: long.read)
-                    _ = try d.decode(prefix)
-                    throw ProbeError("Cancellation control unexpectedly completed")
-                } catch is CancellationError {
-                    trace("cancel drained item=99 charged=\(long.specBytes)")
-                }
+                let result = MP3RangeDecoder.open(bytes: long.media.bytes, read: long.read).flatMap { $0.decode(prefix) }
+                guard case .failure(.cancelled) = result else { throw ProbeError("Cancellation control did not cancel") }
+                trace("cancel drained item=99 charged=\(long.specBytes)")
                 lock.withLock { sources.removeAll { $0 === long }; longPreparation = nil }
             }
             let choice = lock.withLock { () -> Int in
@@ -255,7 +251,7 @@ final class CellularRun: @unchecked Sendable {
             }
             queue[next] = choice
             let (nextSource,nextDecoder) = try open(tracks[queue[next]], next, speculative: true)
-            let runway = try nextDecoder.decode(prefix)
+            let runway = try nextDecoder.decode(prefix).get()
             let head = nextDecoder.hasDeclaredTiming ? 0 : quiet(runway, tail: false)
             let overlap = !skip && (tail > 0 || head > 0) ? 88 : 0
             let cut = endOfTail-overlap
@@ -321,7 +317,7 @@ final class CellularRun: @unchecked Sendable {
             trace("lookup end item=\(next) playerFrame=\(clock)")
             item = next; origin = boundary; source = nextSource; decoder = nextDecoder
             readPosition = Int64(prefixFrames)
-            pending = try decoder.decode(2*rate)
+            pending = try decoder.decode(2*rate).get()
             readPosition += Int64(pending.frameLength)
             if clock > scheduled {
                 let stalled = clock-scheduled

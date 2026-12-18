@@ -87,8 +87,8 @@ import WebKit
                 self.account = account
                 configurePlayer(account)
                 pins.lookup = { [weak self] drive, item, lookup in
-                    guard let self else { throw NativeAccountError.cancelled }
-                    return try await self.lookupMedia(drive, item, lookup: lookup)
+                    guard let self else { return .failure(.cancelled) }
+                    return await self.lookupMedia(drive, item, lookup: lookup)
                 }
                 pins.playerHolds = { [weak self] key in self?.player?.holdsPin(key) == true }
                 pins.allowsSource = { [weak self] root in
@@ -154,8 +154,8 @@ import WebKit
     private func configurePlayer(_ account: NativeAccount) {
         player = player ?? NativePlayback(diagnostics: account.diagnostics,
             pool: MediaPool(unmeteredWiFi: account.unmeteredWiFi)) { [weak self] drive, item, lookup, wifiOnly in
-            guard let self else { throw NativeAccountError.cancelled }
-            return try await self.lookupMedia(drive, item, lookup: lookup, wifiOnly: wifiOnly)
+            guard let self else { return .failure(.cancelled) }
+            return await self.lookupMedia(drive, item, lookup: lookup, wifiOnly: wifiOnly)
         }
         player?.onChange = { [weak self] debugOnly in self?.signalPlayerChange(debugOnly: debugOnly) }
         if let player {
@@ -181,19 +181,19 @@ import WebKit
         publishEvidence(next)
     }
 
-    private func lookupMedia(_ drive: String, _ item: String, lookup: MediaLookup, wifiOnly: Bool = false) async throws -> MediaLocation {
+    private func lookupMedia(_ drive: String, _ item: String, lookup: MediaLookup, wifiOnly: Bool = false) async -> Result<MediaLocation, NativeAccountError> {
         // The previous player and pin generation have drained before this flag opens.
-        guard let account, profileBound else { throw NativeAccountError.cancelled }
+        guard let account, profileBound else { return .failure(.cancelled) }
         if demoActive {
-            guard drive == DemoMusicCatalog.source else { throw NativeAccountError.missingRecording }
+            guard drive == DemoMusicCatalog.source else { return .failure(.missingRecording) }
             // A seek within an admitted occurrence keeps its immutable revision across catalog refreshes.
             if case let .reuse(admitted) = lookup, let admitted, admitted.immutable, !admitted.isRejected, !admitted.accessDenied {
-                return admitted
+                return .success(admitted)
             }
-            guard let media = demo.catalog?.recordings[item] else { throw NativeAccountError.missingRecording }
-            return MediaLocation(url: media.url, etag: media.blob, size: media.size, immutable: true)
+            guard let media = demo.catalog?.recordings[item] else { return .failure(.missingRecording) }
+            return .success(MediaLocation(url: media.url, etag: media.blob, size: media.size, immutable: true))
         }
-        return try await account.media(driveID: drive, itemID: item, lookup: lookup, wifiOnly: wifiOnly)
+        return await account.media(driveID: drive, itemID: item, lookup: lookup, wifiOnly: wifiOnly)
     }
 
     /// A pairing can arrive between two WebKit documents. Bind the shared store once.
@@ -299,32 +299,31 @@ import WebKit
     }
 
     /// Open only the isolated catalog from the neutral chooser. No media or UI state is admitted yet.
-    private func chooseDemo(_ attempt: String, focus: Bool, page: WKWebView, account: NativeAccount) async throws {
+    private func prepareDemo(_ attempt: String, page: WKWebView, account: NativeAccount) async -> Result<Void, NativeAccountError> {
         guard demoChooserAttempt == attempt, account.snapshot["driveID"] is NSNull else {
-            throw NativeAccountError.cancelled
+            return .failure(.cancelled)
         }
         defer { if demoChooserAttempt == attempt { demoChooserAttempt = nil } }
         let confirmedCacheMiss: Bool
         do { confirmedCacheMiss = try demo.loadCatalog() == nil }
         catch {
-            if account.routeIsOffline { throw error }
+            if account.routeIsOffline { return .failure(.unavailable) }
             account.diagnostics.record("Demo catalog could not be read")
             confirmedCacheMiss = false
         }
         if demo.catalog == nil {
-            if account.routeIsOffline { throw NativeAccountError.unavailableOffline }
+            if account.routeIsOffline { return .failure(.unavailableOffline) }
             do { _ = try await demo.refresh() }
             catch {
-                guard demoChooserAttempt == attempt else { throw NativeAccountError.cancelled }
-                if confirmedCacheMiss && account.routeIsOffline { throw NativeAccountError.unavailableOffline }
-                throw error
+                guard demoChooserAttempt == attempt else { return .failure(.cancelled) }
+                if confirmedCacheMiss && account.routeIsOffline { return .failure(.unavailableOffline) }
+                return .failure(.unavailable)
             }
         }
         guard demoChooserAttempt == attempt, page === webView, account.snapshot["driveID"] is NSNull else {
-            throw NativeAccountError.cancelled
+            return .failure(.cancelled)
         }
-        focusDemoTree = focus
-        switchProfile(toDemo: true, account: account)
+        return .success(())
     }
 
     /// Best effort. JS also pulls on startup, so a suspended or replaced page can miss this signal.
@@ -555,8 +554,14 @@ import WebKit
             demoChooserAttempt = attempt
             openingAttempt = attempt
         } else { openingAttempt = nil }
+        // Only actions with a listener-visible admission decision return a Result.
+        let admission = op == "signIn" || op == "demoOpen" || (op == "playback" && args["action"] as? String == "start")
+        func fail(_ code: String) {
+            if admission { replyHandler(["ok": false, "error": code], nil) }
+            else { replyHandler(nil, "failure") }
+        }
         Task<Void, Never> {
-            guard page === webView, !account.cleanupPending, !changingProfile else { replyHandler(nil, "detached"); return }
+            guard page === webView, !account.cleanupPending, !changingProfile else { fail("detached"); return }
             do {
                 let reply: Any
                 switch op {
@@ -583,26 +588,35 @@ import WebKit
                     reply = state
                 case "signIn":
                     guard !demoActive else { throw NativeAccountError.invalidRequest }
-                    var state = try await account.signIn(presenting: self)
-                    if !account.cleanupPending {
-                        do { try await bindSelectedProfile(account) }
-                        catch {
-                            guard page === webView, !account.cleanupPending else { throw NativeAccountError.cancelled }
-                            // Pairing committed. Recovery belongs to the library opening screen.
-                            account.diagnostics.record("Could not open OneDrive storage after sign-in")
-                            replyHandler(nil, "libraryOpeningFailed")
-                            return
-                        }
+                    let result = await account.signIn(presenting: self)
+                    guard page === webView, !account.cleanupPending else { fail("detached"); return }
+                    var state: [String: Any]
+                    switch result {
+                    case .failure(let cause): fail(cause.rawValue); return
+                    case .success(let snapshot): state = snapshot
                     }
-                    guard page === webView, !account.cleanupPending else { throw NativeAccountError.cancelled }
+                    do { try await bindSelectedProfile(account) }
+                    catch {
+                        guard page === webView, !account.cleanupPending else { fail("detached"); return }
+                        // Pairing committed. Recovery belongs to the library opening screen.
+                        account.diagnostics.record("Could not open OneDrive storage after sign-in")
+                        fail("libraryOpeningFailed")
+                        return
+                    }
                     #if DEBUG
                     state["debugPlayback"] = true
                     #endif
                     reply = state
                 case "demoOpen":
                     guard let attempt = openingAttempt else { throw NativeAccountError.invalidRequest }
-                    try await chooseDemo(attempt, focus: args["focus"] as? Bool == true, page: page, account: account)
-                    reply = true
+                    let result = await prepareDemo(attempt, page: page, account: account)
+                    guard page === webView, !account.cleanupPending else { fail("detached"); return }
+                    if case .failure(let cause) = result { fail(cause.rawValue); return }
+                    // Switching retires this document synchronously, so acknowledge admission first.
+                    replyHandler(["ok": true, "value": true], nil)
+                    focusDemoTree = args["focus"] as? Bool == true
+                    switchProfile(toDemo: true, account: account)
+                    return
                 case "demoCatalog":
                     guard demoActive else { throw NativeAccountError.invalidRequest }
                     let snapshot: DemoMusicCatalog?
@@ -720,13 +734,17 @@ import WebKit
                             let validIntent = legacy != nil ? selectionIntent == nil && legacy!.isFinite && legacy! >= 0
                                 : selectionIntent != nil && args["intent"] as? String == selectionIntent
                             guard validIntent, player.sessionID == args["base"] as? String else {
-                                replyHandler(playbackSample(player, account), nil)
+                                fail("detached")
                                 return
                             }
                             guard let index = args["index"] as? Int else { throw NativeAccountError.invalidRequest }
                             let mode = (args["mode"] as? String).flatMap(QueueMode.init(rawValue:))
-                            acceptedPlay = try player.start(tracks: tracks, startIndex: index, delaySeconds: 0, nearEnd: false, forceRefresh: false,
+                            let result = player.start(tracks: tracks, startIndex: index, delaySeconds: 0, nearEnd: false, forceRefresh: false,
                                              folder: folder, folderKey: folderKey, selected: args["selected"] as? Bool == true, timer: args["timer"] as? String, initialMode: mode, favorite: favorite, legacyPosition: legacy)
+                            switch result {
+                            case .failure(let cause): fail(cause.rawValue); return
+                            case .success(let accepted): acceptedPlay = accepted
+                            }
                             if let acceptedPlay { foregroundStartSession = acceptedPlay.session }
                         } else {
                             guard let session = args["session"] as? String, let revision = args["revision"] as? Int else { throw NativeAccountError.invalidRequest }
@@ -735,8 +753,19 @@ import WebKit
                     default:
                         guard let item = args["item"] as? String else { throw NativeAccountError.invalidRequest }
                         let command = try player.applyFromPage(action, item: item, seconds: args["seconds"] as? Double)
-                        applied = command.applied
-                        acceptedPlay = command.play
+                        switch command {
+                        case .success(let play):
+                            applied = true
+                            acceptedPlay = play
+                        case .failure(.ignored):
+                            applied = false
+                        case .failure(.unavailableOffline):
+                            var sample = playbackSample(player, account)
+                            sample["applied"] = false
+                            sample["unavailableOffline"] = true
+                            replyHandler(sample, nil)
+                            return
+                        }
                     }
                     // Queue and access updates share this bridge. Only the drawer sets its subscription.
                     if let showing = args["debugRanges"] as? Bool { showingAudioRanges = showing }
@@ -772,17 +801,17 @@ import WebKit
                           let nearEnd = args["nearEnd"] as? Bool, let force = args["forceRefresh"] as? Bool
                     else { replyHandler(nil, "invalidRequest"); return }
                     let items = try JSONDecoder().decode([IndexedTrack].self, from: JSONSerialization.data(withJSONObject: tracks))
-                    try player.start(tracks: items, delaySeconds: delay, nearEnd: nearEnd, forceRefresh: force)
+                    guard case .success = player.start(tracks: items, delaySeconds: delay, nearEnd: nearEnd, forceRefresh: force)
+                    else { replyHandler(nil, "failure"); return }
                     reply = true
                 case "stopPlayback": player?.stop(); reply = true
                 case "playbackStatus": reply = player?.status ?? "Stopped"
                 #endif
                 default: replyHandler(nil, "invalidRequest"); return
                 }
-                guard page === webView, !account.cleanupPending else { replyHandler(nil, "detached"); return }
-                replyHandler(reply, nil)
-            } catch let error as NativeAccountError { replyHandler(nil, error.rawValue) }
-            catch { replyHandler(nil, "failure") }
+                guard page === webView, !account.cleanupPending else { fail("detached"); return }
+                replyHandler(admission ? ["ok": true, "value": reply] : reply, nil)
+            } catch { replyHandler(nil, "failure") }
         }
     }
 }

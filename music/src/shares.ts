@@ -9,7 +9,7 @@ import { type Favorites, type RootsMap, isFavRef, type Favorite } from './favori
 import { type MusicFolder, isMusicFolder, walkFolder } from './indexer.js';
 import { log, logCatch, logError } from './logger.js';
 import { resolveWalkableRootForItemRef } from './roots.js';
-import { parsePrimaryDocument, ProviderHttpError, type PrimaryStore } from './provider.js';
+import type { PrimaryStore, Result } from './provider.js';
 import type { OneDriveProvider } from './onedrive-provider.js';
 import type { NativeLibrary } from './native-library.js';
 
@@ -54,7 +54,7 @@ export interface Shares {
     loadFromCache(): Promise<void>;
     /** True after reading a valid document or confirming there is none (404). */
     pullFromOneDrive(signal?: AbortSignal): Promise<boolean>;
-    addFromUrl(url: string, signal?: AbortSignal): Promise<ShareRecordPersisted>;
+    addFromUrl(url: string, signal?: AbortSignal): Promise<Result<ShareRecordPersisted, string>>;
     rename(id: string, nextName: string): Promise<void>;
     remove(id: string): Promise<void>;
     setDeniedState(rootKey: string, reason: string | undefined): void;
@@ -115,11 +115,11 @@ export function createShares(deps: SharesDeps, onChange: () => void): Shares {
             while (uploadDirty) {
                 uploadDirty = false;
                 try {
-                    await deps.documents.write(DOCUMENT, JSON.stringify(toData()));
-                    log('shares: saved to OneDrive');
+                    const saved = await deps.documents.write(DOCUMENT, JSON.stringify(toData()));
+                    if (saved.ok) log('shares: saved to OneDrive');
+                    else logError(`shares: OneDrive save failed: ${saved.error}`);
                 } catch (e) {
-                    if (e instanceof ProviderHttpError) logError(`shares: OneDrive save failed: ${e.status}`);
-                    else logCatch('shares:onedrive-save')(e);
+                    logCatch('shares:onedrive-save')(e);
                 }
             }
             uploadRunning = false;
@@ -144,14 +144,18 @@ export function createShares(deps: SharesDeps, onChange: () => void): Shares {
 
         async pullFromOneDrive(signal) {
             try {
-                const text = await deps.documents.read(DOCUMENT, signal);
-                signal?.throwIfAborted();
-                if (text === null) {
+                const read = await deps.documents.read(DOCUMENT, signal);
+                if (signal?.aborted) return false;
+                if (!read.ok) {
+                    if (typeof read.error === 'number') logError(`shares: OneDrive load failed: ${read.error}`);
+                    return false;
+                }
+                if (read.value === null) {
                     loadedMembership = true;
                     return true;
                 }
-                const server = parsePrimaryDocument(text, 'shares:onedrive-load') as SharesData;
-                if (!server || !Array.isArray(server.shares)) return false;
+                const server = read.value as SharesData;
+                if (!Array.isArray(server.shares)) return false;
                 const serverTime = server.updatedAt || 0;
                 if (loadedMembership && serverTime <= updatedAt) return true;
                 const previous = shares;
@@ -166,26 +170,28 @@ export function createShares(deps: SharesDeps, onChange: () => void): Shares {
                 return true;
             } catch (error) {
                 if (signal?.aborted) return false;
-                if (error instanceof ProviderHttpError) logError(`shares: OneDrive load failed: ${error.status}`);
-                else logCatch('shares:onedrive-load')(error);
+                logCatch('shares:onedrive-load')(error);
                 return false;
             }
         },
 
         async addFromUrl(url, signal) {
             const trimmed = url.trim();
-            if (!trimmed) throw new Error('Share URL is required');
+            if (!trimmed) return {ok: false, error: 'Share URL is required'};
             log('shares:addFromUrl start');
-            const { shareId, token } = await deps.oneDrive.readShareIdentity(trimmed, signal);
-
-            if (shares.some((s) => s.shareId === shareId)) {
-                throw new Error('This share is already connected');
-            }
+            const identity = await deps.oneDrive.readShareIdentity(trimmed, signal);
+            if (!identity.ok) return identity;
+            if (signal?.aborted) return {ok: false, error: 'Cancelled'};
+            const { shareId, token } = identity.value;
+            if (shares.some(s => s.shareId === shareId)) return {ok: false, error: 'This share is already connected'};
 
             const rootKey = 'share:' + shareId;
             const applyAccess = deps.beginSourceProbe?.(rootKey);
-            const { driveId, rootItemId, name, response } = await deps.oneDrive.redeemShareFolder(token, signal);
-            signal?.throwIfAborted();
+            const folder = await deps.oneDrive.redeemShareFolder(token, signal);
+            if (!folder.ok) return folder;
+            // The reply may have been decoding when the dialog was dismissed.
+            if (signal?.aborted) return {ok: false, error: 'Cancelled'};
+            const { driveId, rootItemId, name, response } = folder.value;
             const now = Date.now();
             const record: ShareRecordPersisted = {
                 id: crypto.randomUUID(),
@@ -206,7 +212,7 @@ export function createShares(deps: SharesDeps, onChange: () => void): Shares {
             onChange();
             scheduleOneDriveUploadFireAndForget();
             log('shares:addFromUrl success');
-            return record;
+            return {ok: true, value: record};
         },
 
         async rename(id, nextName) {

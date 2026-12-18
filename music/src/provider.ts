@@ -1,29 +1,17 @@
-/** Remote app documents. Only a confirmed absence is returned as null. */
+/** Expected outcomes are explicit. Diagnostics never select a branch. */
+export type Result<T, E> = {ok: true; value: T} | {ok: false; error: E};
+
+/** Only a confirmed missing document returns a successful null. */
 export interface PrimaryStore {
-    read(name: string, signal?: AbortSignal): Promise<string | null>;
-    write(name: string, text: string, signal?: AbortSignal): Promise<void>;
+    read(name: string, signal?: AbortSignal): Promise<Result<object | null, number | 'unreadable' | 'invalid'>>;
+    write(name: string, text: string, signal?: AbortSignal): Promise<Result<void, number>>;
 }
 
-/** Media access for HTML audio and the browser's complete-file cache. */
+/** A valid lookup with no URL invalidates a cached link. Network or decoding failures do not. */
+export type MediaFailure = number | 'unavailable' | 'unreadable' | 'invalid' | 'cancelled'
+    | {status: 429; retryAfterMs: number};
 export interface BrowserMedia {
     /** expiresAt is an absolute timestamp in epoch milliseconds. */
-    playbackUrl(driveId: string, itemId: string): Promise<Readonly<{ url: string; expiresAt?: number }>>;
-    download(driveId: string, itemId: string, signal: AbortSignal): Promise<Blob>;
-}
-
-/** Preserve the transport status for the caller's retry and evidence policy. */
-export class ProviderHttpError extends Error {
-    constructor(readonly status: number, message = 'HTTP ' + status) {
-        super(message);
-    }
-}
-
-/** The provider responded successfully but supplied no playable URL. */
-export class MediaUnavailableError extends Error {}
-export class MediaTransientError extends Error {}
-
-/** App-folder reads return HTTP 200. Keep payload text out of diagnostics. */
-export function parsePrimaryDocument(text: string, operation: string): unknown {
-    try { return JSON.parse(text); }
-    catch { throw new Error(operation + ': invalid JSON status=200'); }
+    playbackUrl(driveId: string, itemId: string): Promise<Result<{ url: string; expiresAt?: number }, MediaFailure>>;
+    download(driveId: string, itemId: string, signal: AbortSignal): Promise<Result<Blob, MediaFailure>>;
 }

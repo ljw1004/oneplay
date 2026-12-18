@@ -1,6 +1,6 @@
 /** The public catalog supplies the same byte identity to download and playback. */
 import type { MusicFile, MusicFolder } from './indexer.js';
-import { MediaUnavailableError, ProviderHttpError, type BrowserMedia } from './provider.js';
+import type { BrowserMedia } from './provider.js';
 
 export const DEMO_SOURCE = 'demo';
 export const DEMO_INDEX_URL = 'https://ljw1004.github.io/oneplay-test/music/index.json';
@@ -76,30 +76,37 @@ export async function fetchDemoCatalog(signal: AbortSignal): Promise<DemoCatalog
         credentials: 'omit', cache: 'no-cache', redirect: 'error',
         signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
     });
-    if (response.status !== 200) throw new ProviderHttpError(response.status);
+    if (response.status !== 200) throw new Error('Demo catalog unavailable');
     const text = new TextDecoder('utf-8', {fatal: true}).decode(await response.arrayBuffer());
     return parseDemoCatalog(JSON.parse(text));
 }
 
 /** Read immutable recordings with no auth, preserving the normal browser cache key contract. */
 export function createDemoMedia(current: () => DemoCatalog | undefined): BrowserMedia {
-    function recording(driveId: string, itemId: string): DemoRecording {
-        const entry = driveId === DEMO_SOURCE ? current()?.recordings.get(itemId) : undefined;
-        if (!entry) throw new MediaUnavailableError('Demo recording is unavailable');
-        return entry;
-    }
+    const recording = (driveId: string, itemId: string) =>
+        driveId === DEMO_SOURCE ? current()?.recordings.get(itemId) : undefined;
     return {
         async playbackUrl(driveId, itemId) {
-            return {url: recording(driveId, itemId).url};
+            const entry = recording(driveId, itemId);
+            return entry ? {ok: true, value: {url: entry.url}} : {ok: false, error: 'unavailable'};
         },
         async download(driveId, itemId, signal) {
-            const {url, bytes} = recording(driveId, itemId);
-            const response = await fetch(url, {credentials: 'omit', redirect: 'error',
-                signal: AbortSignal.any([signal, AbortSignal.timeout(180_000)])});
-            if (response.status !== 200) throw new ProviderHttpError(response.status);
-            const body = await response.blob();
-            if (body.size !== bytes) throw new Error('Demo recording length mismatch');
-            return body.type === 'audio/mpeg' ? body : body.slice(0, body.size, 'audio/mpeg');
+            const entry = recording(driveId, itemId);
+            if (!entry) return {ok: false, error: 'unavailable'};
+            const deadline = AbortSignal.timeout(180_000);
+            try {
+                const response = await fetch(entry.url, {credentials: 'omit', redirect: 'error',
+                    signal: AbortSignal.any([signal, deadline])});
+                if (signal.aborted) return {ok: false, error: 'cancelled'};
+                if (response.status === 404 || response.status === 410) return {ok: false, error: 'unavailable'};
+                if (response.status !== 200) return {ok: false, error: response.status};
+                const body = await response.blob();
+                if (signal.aborted) return {ok: false, error: 'cancelled'};
+                if (body.size !== entry.bytes) return {ok: false, error: 'unreadable'};
+                return {ok: true, value: body.type === 'audio/mpeg' ? body : body.slice(0, body.size, 'audio/mpeg')};
+            } catch {
+                return {ok: false, error: signal.aborted ? 'cancelled' : deadline.aborted ? 504 : 503};
+            }
         },
     };
 }

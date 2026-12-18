@@ -1,3 +1,4 @@
+import type { Result } from './provider.js';
 import type { NativeLogEntry } from './logger-web.js';
 import type { AuthFetchOptions, EvidenceState } from './auth.js';
 
@@ -6,6 +7,9 @@ import type { AuthFetchOptions, EvidenceState } from './auth.js';
 interface ReplyHandler {
     postMessage(message: Record<string, unknown>): Promise<unknown>;
 }
+
+export type Admission<T> = Result<T, 'cancelled' | 'wrongAccount' | 'unavailableOffline' | 'libraryOpeningFailed'
+    | 'forbidden' | 'invalidRequest' | 'detached' | 'unavailable' | 'transient' | 'timeout' | 'interactionRequired' | 'unbound' | 'cleanupPending'>;
 
 interface NativeAccountState {
     readonly driveID: string | null;
@@ -82,7 +86,13 @@ export function createNativeLibrary(handler: ReplyHandler) {
             });
         };
 
-        if (!signal) return readResponse();
+        // A failed channel provides no HTTP reply. Caller cancellation still
+        // wins, including while reading a large, chunked response.
+        const transport = readResponse().catch(() => {
+            signal?.throwIfAborted();
+            return new Response(null, {status: 503});
+        });
+        if (!signal) return transport;
         let onAbort!: () => void;
         const cancelled = new Promise<never>((_, reject) => {
             onAbort = () => {
@@ -92,7 +102,7 @@ export function createNativeLibrary(handler: ReplyHandler) {
             signal.addEventListener('abort', onAbort, { once: true });
         });
         try {
-            return await Promise.race([readResponse(), cancelled]);
+            return await Promise.race([transport, cancelled]);
         } finally {
             signal.removeEventListener('abort', onAbort);
         }
@@ -137,17 +147,22 @@ export function createNativeLibrary(handler: ReplyHandler) {
             state = { ...state, evidence: next };
             if (next !== prev) library.onEvidenceChange(next, prev);
         },
-        async loadAccountState(op: 'state' | 'signIn') {
+        async loadAccountState(op: 'state' | 'signIn'): Promise<Admission<void>> {
             const requestedFrom = state;
-            const next = await post({ op }) as NativeAccountState;
+            const reply = await post({ op });
+            const admission: Admission<NativeAccountState> = op === 'signIn'
+                ? reply as Admission<NativeAccountState> : {ok: true, value: reply as NativeAccountState};
+            if (!admission.ok) return admission;
+            const next = admission.value;
             const previous = state;
             // Pairing can await native store setup after capturing its snapshot.
             // An evidence event observed during that wait owns reachability.
             state = requestedFrom === previous ? next : {...next, evidence: previous.evidence};
             if (state.evidence !== previous.evidence) library.onEvidenceChange(state.evidence, previous.evidence);
+            return {ok: true, value: undefined};
         },
         requireInteractiveReconnectForDebug: () => post({ op: 'debugRequireInteractiveReconnect' }),
-        openDemo: (attempt: string, focus: boolean) => post({op: 'demoOpen', attempt, focus}),
+        openDemo: (attempt: string, focus: boolean) => post({op: 'demoOpen', attempt, focus}) as Promise<Admission<true>>,
         cancelDemoOpen: (attempt: string) => post({op: 'demoCancelOpen', attempt}),
         demoCatalog: (refresh: boolean) => post({op: 'demoCatalog', refresh}),
         openDemoCredits: () => post({op: 'demoCredits'}),
@@ -226,24 +241,26 @@ export function createNativeLibrary(handler: ReplyHandler) {
                     if (!allowed && current()) retryDenials.set(root, async () => {
                         // A newer probe supersedes this one. Until it supplies an actual verdict,
                         // the last confirmed denial is still unresolved for this source.
-                        if (connected() && !current()) throw new Error('Waiting for confirmed playback access');
-                        return commit();
+                        if (connected() && !current()) return false;
+                        await commit(); // Swift may also retire this proof without applying it.
+                        return true;
                     });
                     throw error;
                 }
             };
         },
         /** Any in-flight confirmed denial or disconnect precedes admission of a new queue. */
-        async waitForPlaybackAccess(inQueue: (root: string) => boolean = () => true): Promise<void> {
+        async waitForPlaybackAccess(inQueue: (root: string) => boolean = () => true): Promise<boolean> {
             await writes;
             // A successful update for some other root cannot acknowledge this denied source.
             // Recheck the captured proof on retry; Swift rejects a grant invalidated in between.
             for (const [root, retry] of retryDenials) {
                 if (!inQueue(root)) continue;
                 // A retired account proof has no authority to change Swift's new policy.
-                await retry();
+                if (!await retry()) return false;
                 if (retryDenials.get(root) === retry) retryDenials.delete(root);
             }
+            return true;
         },
         playIndexed: (tracks: {driveId: string; itemId: string}[], nearEnd: boolean, forceRefresh: boolean, delaySeconds: number) =>
             post({ op: 'playIndexed', tracks, nearEnd, forceRefresh, delaySeconds }),

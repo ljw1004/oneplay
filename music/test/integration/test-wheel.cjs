@@ -394,16 +394,17 @@ module.exports = {
                     }
                     const reply = {sequence: ++sequence, snapshot: sample};
                     if (action === 'intent') return {...reply, base: ''};
+                    if (action === 'play' && rejecting) return {...reply, applied:false, unavailableOffline:true};
                     if (action === 'start') {
-                        if (rejecting) throw new Error('unavailableOffline');
+                        if (rejecting) return {ok:false, error:'unavailableOffline'};
                         const old = {...reply, snapshot: {...sample, ...acceptedPlay, foregroundStart:true, item: 'a', state: 'positioning'}};
                         await new Promise(resolve => { window.releasePlay = resolve; });
-                        return {...old, acceptedPlay};
+                        return {ok:true, value:{...old, acceptedPlay}};
                     }
                     return reply;
                 }};
                 const drawer = attachNativePlayback(native, footer,
-                    info => { window.paintedTrack = info?.track.at(-1); }, () => {}, () => {}, {
+                    info => { window.paintedTrack = info?.track.at(-1); }, () => {}, message => { window.playerError = message; }, {
                         initial, onStateChange: state => { window.savedDrawer = state; },
                         captureMarkerReveal: () => { window.revealedTrack = window.paintedTrack; },
                     });
@@ -467,6 +468,9 @@ module.exports = {
             await window.rejectSelection();
             window.publish('a', 4, 'paused', false); // Legacy restore after blocked selections.
         });
+        assert.equal(await page.evaluate(() => window.playerError), 'No offline tracks are available here.');
+        await page.locator('.footer-playpause').evaluate(el => el.click());
+        await page.waitForFunction(() => window.playerError === 'This track isn’t available offline.');
         assert.equal(await isExpanded(), 'true');
         assert.equal(await page.evaluate(() => window.savedDrawer), undefined);
         assert.equal(await page.evaluate(() => window.revealedTrack), undefined);
@@ -560,7 +564,7 @@ module.exports = {
                 const accounts = new Map([['drive', {driveId: 'drive', folder}]]);
                 const roots = new Map([['drive', {type: 'onedrive', key: 'drive', name: 'Drive', info: {driveId: 'drive'}, folder}]]);
                 const audio = document.querySelector('audio');
-                const p = createPlayback(audio, document.querySelector('#footer'), async () => { throw new Error('Media unavailable'); });
+                const p = createPlayback(audio, document.querySelector('#footer'), async () => ({ok:false, error:'unavailable'}));
                 const wav = await (await fetch('edit.wav')).arrayBuffer();
                 p.setDownloads({getOfflineBlob: async (_, id) => {
                     window.lastRead = id;
@@ -571,7 +575,7 @@ module.exports = {
                 const favs = createFavorites({dbGet, dbPut: async (key, value) => {
                     await dbPut(key, value);
                     if (window.holdWrite) await new Promise(resolve => { window.releaseWrite = resolve; });
-                }, documents: {read: async () => null, write: async () => {}}, fenceQueueEdit: () => p.fenceQueueEdit()}, async () => {
+                }, documents: {read: async () => ({ok:true,value:null}), write: async () => ({ok:true,value:undefined})}, fenceQueueEdit: () => p.fenceQueueEdit()}, async () => {
                     p.setContext(favs, roots);
                     await p.refreshLibraryQueue(true);
                 });
@@ -723,14 +727,14 @@ module.exports = {
             const roots = new Map([['drive', {type: 'onedrive', key: 'drive', name: 'Album', folder, info: {driveId: 'drive'}}]]);
             const accounts = new Map([['drive', {driveId: 'drive', folder}]]);
             const audio = document.querySelector('audio');
-            const player = createPlayback(audio, document.querySelector('#footer'), async () => { throw new Error('Media unavailable'); });
+            const player = createPlayback(audio, document.querySelector('#footer'), async () => ({ok:false, error:'unavailable'}));
             const wav = await (await fetch('mode.wav')).arrayBuffer();
             player.setDownloads({getOfflineBlob: async (_, id) => {
                 const bytes = new Uint8Array(wav.slice(0));
                 bytes[44] = id.charCodeAt(0);
                 return new Blob([bytes], {type: 'audio/wav'});
             }});
-            const favorites = createFavorites({dbPut: async () => {}, documents: {read: async () => null, write: async () => {}}}, async () => {
+            const favorites = createFavorites({dbPut: async () => {}, documents: {read: async () => ({ok:true,value:null}), write: async () => ({ok:true,value:undefined})}}, async () => {
                 player.setContext(favorites, roots);
                 await player.refreshLibraryQueue(true);
             });
@@ -884,7 +888,7 @@ module.exports = {
             tree.setFavorites(createFavorites({}, () => {}));
             const media = URL.createObjectURL(await (await fetch('wheel-test.wav')).blob());
             const player = createPlayback(document.querySelector('audio'), document.querySelector('#footer'),
-                async () => ({url: media}));
+                async () => ({ok:true, value:{url:media}}));
             player.onPlaybackChange = tree.setPlaybackInfo;
             const accounts = new Map([['drive', {driveId: 'drive', folder}]]);
             await player.playFolder(root, accounts);
@@ -950,7 +954,7 @@ module.exports = {
             const blob = await (await fetch('wheel-test.wav')).blob();
             const mediaUrl = URL.createObjectURL(blob);
             window.replaceWheelTestSource = () => { audio.src = URL.createObjectURL(blob); };
-            const player = createPlayback(audio, document.querySelector('#footer'), async () => ({url: mediaUrl}));
+            const player = createPlayback(audio, document.querySelector('#footer'), async () => ({ok:true, value:{url:mediaUrl}}));
             const folder = { id: 'root', children: { A: { id: 'a' }, B: { id: 'b' } } };
             const accounts = new Map([['drive', { driveId: 'drive', folder }]]);
             document.querySelector('#start').onclick = () => player.playTrack(['OnePlay Music', 'drive', 'A'], accounts);

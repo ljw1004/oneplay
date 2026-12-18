@@ -151,8 +151,43 @@ async function checkShareDiagnostics(browser, url) {
         const page = await context.newPage();
         await page.goto(url);
         await page.locator('.row-icon-settings').first().click();
-        await page.getByRole('button', { name: /Add share URL/ }).click();
+        // The provider can finish after any form of dismissal, or abort a
+        // stream even though the listener still owns the dialog.
+        const add = page.getByRole('button', { name: /Add share URL/ });
+        for (const dismissal of ['cancel', 'backdrop', 'replacement']) {
+            await page.evaluate(() => {
+                window._testSettingsAddShare = (_url, signal) => new Promise(resolve => {
+                    window.pendingAdd = {signal, resolve};
+                });
+            });
+            await add.click();
+            await page.locator('.modal input').fill(shareURL);
+            await page.locator('.modal-confirm').click();
+            if (dismissal === 'cancel') await page.locator('.modal-cancel').click();
+            if (dismissal === 'backdrop') await page.locator('.modal-backdrop').click({position: {x:4,y:4}});
+            if (dismissal === 'replacement') await page.evaluate(async () => {
+                const {showModal} = await import('./dist/modal.js');
+                showModal('Replacement', () => {});
+            });
+            assert(await page.evaluate(() => {
+                window.pendingAdd.resolve();
+                return window.pendingAdd.signal.aborted;
+            }));
+            if (dismissal === 'replacement') {
+                await page.getByText('Replacement').waitFor();
+                await page.locator('.modal-backdrop').click({position: {x:4,y:4}});
+            }
+        }
+        await page.evaluate(() => {
+            window._testSettingsAddShare = async () => { throw new DOMException('wrongAccount', 'AbortError'); };
+        });
+        await add.click();
         await page.locator('.modal input').fill(shareURL);
+        await page.locator('.modal-confirm').click();
+        await page.getByText('Action failed').waitFor();
+        assert.equal(await page.locator('.modal input').inputValue(), shareURL);
+        assert(await page.locator('.modal-confirm').isEnabled());
+        await page.evaluate(() => { delete window._testSettingsAddShare; });
         await page.locator('.modal-confirm').click();
         await page.waitForFunction(() => window._testSettings.isOpen() && [...window._testTree.getRoots().values()].some(r =>
             r.type === 'share' && r.folder?.children['Test.mp3']));
@@ -259,7 +294,9 @@ async function checkShareDiagnostics(browser, url) {
         // Another settings command can reconnect while the old writer still holds its
         // cache lease. Use that command directly while the first confirmation is open.
         const replacement = await page.evaluate(async link => {
-            const share = await window._testShares.addFromUrl(link);
+            const result = await window._testShares.addFromUrl(link);
+            if (!result.ok) throw Error("Share redemption failed");
+            const share = result.value;
             return { id: share.id, pins: window._testFavorites.getFolderPins() };
         }, shareURL);
         assert.notEqual(replacement.id, oldConnection);
@@ -294,7 +331,8 @@ async function checkShareDiagnostics(browser, url) {
         await page.locator('.settings-share-trash').click();
         await page.getByText('This will clear the offline setting for 1 folder in this share.').waitFor();
         await page.locator('.modal-danger').click();
-        await page.getByText('Injected favorites disk failure').waitFor();
+        await page.getByText('Action failed').waitFor();
+        assert.equal(await page.locator('.modal').getByText('Injected favorites disk failure').count(), 0);
         const beforeRetry = await page.evaluate(async () => {
             const { dbGet } = await import('./dist/db.js');
             return { shares: (await dbGet('shares')).shares.map(s => s.id),

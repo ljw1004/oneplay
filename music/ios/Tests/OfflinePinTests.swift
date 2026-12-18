@@ -39,7 +39,7 @@ final class PinCDN: URLProtocol {
         config.protocolClasses = [PinCDN.self]
         let restored = OfflinePins(configuration: config)
         restored.updateEvidence("no-evidence", publicMedia: true)
-        restored.lookup = { _, _, _ in MediaLocation(url: URL(string: "https://pin.test/clip")!, etag: "v1", size: 3) }
+        restored.lookup = { _, _, _ in .success(MediaLocation(url: URL(string: "https://pin.test/clip")!, etag: "v1", size: 3)) }
         try await restored.bind(store)
         let saved = expectation(description: "Restored public pin completed without a reachability probe")
         restored.onChange = {
@@ -69,12 +69,12 @@ final class PinCDN: URLProtocol {
         pins.lookup = { _, _, policy in
             lookups += 1
             if lookups > 1 {
-                guard case .fresh = policy else { XCTFail("Size mismatch reused stale metadata"); throw NativeAccountError.invalidRequest }
+                guard case .fresh = policy else { XCTFail("Size mismatch reused stale metadata"); return .failure(.invalidRequest) }
                 XCTAssertFalse(FileManager.default.fileExists(atPath: store.pinURL(key, suffix: "mp3").path))
-                if lookups == 2 { throw NativeAccountError.transient }
+                if lookups == 2 { return .failure(.timeout) }
             }
             let url = URL(string: lookups == 1 ? "https://pin.test/short" : "https://pin.test/tone")!
-            return MediaLocation(url: url, etag: "v1", size: Int64(song.count))
+            return .success(MediaLocation(url: url, etag: "v1", size: Int64(song.count)))
         }
         try pins.apply(owners: [owner("one"), owner("two", paused: true)])
         let published = expectation(description: "Truncated download recovers without user input")
@@ -117,8 +117,8 @@ final class PinCDN: URLProtocol {
         try await resumed.bind(store)
         await resumed.connectSession()
         resumed.lookup = { _, item, _ in
-            return MediaLocation(url: URL(string: "https://pin.test/" + item)!, etag: "v1",
-                                 size: Int64(item == "empty" ? 0 : item == "bad" ? 3 : tone.count))
+            return .success(MediaLocation(url: URL(string: "https://pin.test/" + item)!, etag: "v1",
+                                 size: Int64(item == "empty" ? 0 : item == "bad" ? 3 : tone.count)))
         }
         let complete = expectation(description: "Every complete indexed recording becomes available offline")
         resumed.onChange = {
@@ -133,11 +133,11 @@ final class PinCDN: URLProtocol {
         XCTAssertEqual(cold.completeKeys, Set(names.keys))
         XCTAssertEqual(try Data(contentsOf: store.pinURL("d:bad", suffix: "flac")), Data([1,2,3]))
         XCTAssertEqual(try Data(contentsOf: store.pinURL("d:empty", suffix: "mp3")), Data())
-        let player = NativePlayback { _,_,_,_ in XCTFail("Offline playback requested the network"); throw NativeAccountError.transient }
+        let player = NativePlayback { _,_,_,_ in XCTFail("Offline playback requested the network"); return .failure(.transient) }
         try player.restoreIfNeeded(from: coldStore)
         player.setOfflineAvailability(cold.completeKeys)
         let tracks = ["empty","bad","tone"].map { IndexedTrack(driveId:"d", itemId:$0, path:[$0 == "tone" ? "Old title.flac" : names["d:" + $0]!], key:$0) }
-        try player.start(tracks:tracks, delaySeconds:0, nearEnd:false, forceRefresh:false)
+        _ = try player.start(tracks:tracks, delaySeconds:0, nearEnd:false, forceRefresh:false).get()
         defer { player.stop() }
         let deadline = ContinuousClock.now + .seconds(6)
         while (player.snapshot["position"] as? Double ?? 0) < 0.05, .now < deadline { try await Task.sleep(for:.milliseconds(10)) }
@@ -217,7 +217,7 @@ final class PinCDN: URLProtocol {
         await cold.connectSession()
         let overQuota = expectation(description: "A 2 GiB quota holds the remaining lookup")
         overQuota.isInverted = true
-        cold.lookup = { _,_,_ in overQuota.fulfill(); throw NativeAccountError.unavailable }
+        cold.lookup = { _,_,_ in overQuota.fulfill(); return .failure(.unavailable) }
         cold.updateEvidence("evidence:signed-in")
         await fulfillment(of: [overQuota], timeout: 0.15)
         let file = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ScaleTone", withExtension: "mp3"))
@@ -226,7 +226,7 @@ final class PinCDN: URLProtocol {
         var lookups = [String]()
         cold.lookup = { _, id, _ in
             lookups.append(id)
-            return MediaLocation(url: URL(string: "https://pin.test/padded-tone")!, etag: "v2", size: Int64(song.count))
+            return .success(MediaLocation(url: URL(string: "https://pin.test/padded-tone")!, etag: "v2", size: Int64(song.count)))
         }
         let finished = expectation(description: "The 5 GiB quota admits and finishes the new track")
         cold.onChange = {
@@ -241,11 +241,11 @@ final class PinCDN: URLProtocol {
         XCTAssertEqual(offline.completeKeys, Set(keys + [pending]))
         XCTAssertEqual(offline.snapshot(after: nil)["total"] as? Int, 2_800_000_000 + song.count)
         XCTAssertEqual(try Data(contentsOf: store.pinURL(pending, suffix: "mp3")), song)
-        let player = NativePlayback { _,_,_,_ in XCTFail("The cached track requested the network"); throw NativeAccountError.transient }
+        let player = NativePlayback { _,_,_,_ in XCTFail("The cached track requested the network"); return .failure(.transient) }
         try player.restoreIfNeeded(from: store)
         player.setOfflineAvailability(offline.completeKeys)
         let next = IndexedTrack(driveId:"library", itemId:"next", path:["Music","library","Album","New.mp3"])
-        try player.start(tracks: [next], delaySeconds:0, nearEnd:false, forceRefresh:false)
+        _ = try player.start(tracks: [next], delaySeconds:0, nearEnd:false, forceRefresh:false).get()
         let deadline = ContinuousClock.now + .seconds(5)
         while (player.snapshot["position"] as? Double ?? 0) < 0.05, .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertGreaterThanOrEqual(player.snapshot["position"] as? Double ?? 0, 0.05, player.status)
@@ -264,8 +264,8 @@ final class PinCDN: URLProtocol {
         let file = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ScaleTone", withExtension: "mp3"))
         let length = try Data(contentsOf: file).count
         pins.lookup = { _, item, _ in
-            if item == "gone" { throw NativeAccountError.forbidden }
-            return MediaLocation(url: URL(string: "https://pin.test/tone")!, etag: "v1", size: Int64(length))
+            if item == "gone" { return .failure(.forbidden) }
+            return .success(MediaLocation(url: URL(string: "https://pin.test/tone")!, etag: "v1", size: Int64(length)))
         }
         try pins.apply(owners: [["id":"mix", "complete":true, "paused":false, "sources":["library":["d:gone":"Gone.mp3","d:ok":"Okay.mp3"]]]])
         let finished = expectation(description: "Healthy pin survives its neighbor's 404")
@@ -302,13 +302,13 @@ final class PinCDN: URLProtocol {
         // Removing the album leaves the playlist's verified copy available offline.
         try pins.apply(owners: [playlist])
         XCTAssertEqual(pins.completeKeys, ["d:A"])
-        let player = NativePlayback { _,_,_,_ in XCTFail("The pin is local"); throw NativeAccountError.transient }
+        let player = NativePlayback { _,_,_,_ in XCTFail("The pin is local"); return .failure(.transient) }
         try player.restoreIfNeeded(from: store)
         player.setOfflineAvailability(pins.completeKeys)
         pins.playerHolds = player.holdsPin
         player.onChange = { debug in if !debug { pins.releaseUnusedLeases() } }
-        try player.start(tracks: [IndexedTrack(driveId:"d", itemId:"A", path:["Music","d","A"], key:"A")],
-                         delaySeconds:0, nearEnd:false, forceRefresh:false)
+        _ = try player.start(tracks: [IndexedTrack(driveId:"d", itemId:"A", path:["Music","d","A"], key:"A")],
+                         delaySeconds:0, nearEnd:false, forceRefresh:false).get()
         defer { player.stop() }
         let start = ContinuousClock.now + .seconds(4)
         while player.snapshot["state"] as? String != "playing", .now < start { try await Task.sleep(for: .milliseconds(10)) }
@@ -331,11 +331,11 @@ final class PinCDN: URLProtocol {
         try FileManager.default.createDirectory(at: store.pinDirectory, withIntermediateDirectories: true)
         let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ScaleTone", withExtension: "mp3"))
         let tracks = ["absent", "one", "missing", "two"].map { IndexedTrack(driveId: "d", itemId: $0, path: ["Music", "Album", $0], key: $0) }
-        let player = NativePlayback { _, _, _, _ in XCTFail("Offline playback requested a URL"); throw NativeAccountError.transient }
+        let player = NativePlayback { _, _, _, _ in XCTFail("Offline playback requested a URL"); return .failure(.transient) }
         for key in ["d:one","d:two"] { try FileManager.default.copyItem(at: fixture, to: store.pinURL(key)) }
         try player.restoreIfNeeded(from: store)
         player.setOfflineAvailability(["d:one","d:two"])
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, selected: false)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, selected: false).get()
         defer { player.stop() }
         for target in ["one", "two"] {
             let deadline = ContinuousClock.now + .seconds(8)

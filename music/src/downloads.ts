@@ -30,9 +30,9 @@ import {
     audioGet, audioPut, audioDeleteBatch, audioFileSizes, audioClear,
 } from './db.js';
 import type { FolderPin } from './favorites.js';
-import type { EvidenceState } from './auth.js';
-import { MediaTransientError, MediaUnavailableError, ProviderHttpError, type BrowserMedia } from './provider.js';
-import { log, logError, logCatch, errorMessage, errorDetail } from './logger.js';
+import { waitForMsWithAbort, type EvidenceState } from './auth.js';
+import type { BrowserMedia } from './provider.js';
+import { log, logError, logCatch, errorDetail } from './logger.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -124,8 +124,6 @@ export interface DownloadsDeps {
     canTransfer?(): boolean;
     /** Delegates HTTP status evidence classification to auth evidence owner. */
     provideEvidenceFromHttpStatus(status: number, reason: string): EvidenceState;
-    /** Delegates error evidence classification to auth evidence owner. */
-    provideEvidenceFromError(error: unknown, reason: string): EvidenceState;
 }
 
 // ---------------------------------------------------------------------------
@@ -154,7 +152,7 @@ const defaultDeps = {
  * sets pushed in by the caller.
  */
 export function createDownloads(
-    deps: Partial<DownloadsDeps> & Pick<DownloadsDeps, 'download' | 'getEvidence' | 'provideEvidenceFromHttpStatus' | 'provideEvidenceFromError'>,
+    deps: Partial<DownloadsDeps> & Pick<DownloadsDeps, 'download' | 'getEvidence' | 'provideEvidenceFromHttpStatus'>,
 ): Downloads {
     const d: DownloadsDeps = { ...defaultDeps, ...deps } as DownloadsDeps;
     const canTransfer = d.canTransfer ?? (() => d.getEvidence() === 'evidence:signed-in');
@@ -166,6 +164,7 @@ export function createDownloads(
     let overQuota = false;
     let controller = new AbortController();
     let activeDownloads = 0;
+    let throttledWorkers = 0;
     const pendingSaves = new Set<Promise<void>>();
     let quotaBytes: number = d.loadQuotaBytes();
     let lastError: string | undefined;
@@ -200,6 +199,7 @@ export function createDownloads(
         controller.abort();
         controller = new AbortController();
         activeDownloads = 0;
+        throttledWorkers = 0;
         queue = [];
         recalculating = Promise.resolve().then(async () => {
             let inventory = files;
@@ -244,7 +244,7 @@ export function createDownloads(
     // -- Download pump -------------------------------------------------------
 
     function pumpDownloads(): void {
-        while (!recalculating && activeDownloads < MAX_CONCURRENT && queue.length > 0
+        while (!recalculating && !throttledWorkers && activeDownloads < MAX_CONCURRENT && queue.length > 0
             && canTransfer() && !overQuota) {
             const item = queue.shift()!;
             downloadOneTrack(item);
@@ -258,10 +258,10 @@ export function createDownloads(
      *
      * Error classification per DESIGN.md:
      * - 404 → remove from queue (track deleted/moved)
-     * - 429/500/502/503 → push to back of queue (transient)
-     * - timeout/408/504 → transition to no-evidence
+     * - 429 → suspend the queue through Retry-After
+     * - 408/500/502/503/504 → requeue until fresh evidence arrives
      * - 401 post-refresh → transition to evidence:signed-out
-     * - Network exceptions (TypeError: Failed to fetch) → push to back (transient)
+     * - Transport failures use 503 and pause until fresh evidence arrives.
      * - Other errors → remove from queue
      */
     function downloadOneTrack(item: QueueItem): void {
@@ -272,8 +272,27 @@ export function createDownloads(
 
         (async () => {
             try {
-                const blob = await d.download(item.driveId, item.itemId, signal);
+                const transfer = await d.download(item.driveId, item.itemId, signal);
                 if (signal.aborted) return;
+                if (!transfer.ok) {
+                    const failure = transfer.error;
+                    if (failure === 'cancelled') return;
+                    if (failure === 'unavailable') result = {unavailable: key};
+                    else if (failure === 'invalid') {
+                        lastError = 'Invalid recording details.';
+                        dirty = true;
+                    } else if (failure === 429 || typeof failure === 'object') {
+                        // Even a second worker finishing early must respect the longest active delay.
+                        throttledWorkers++;
+                        queue.push(item);
+                        await waitForMsWithAbort(failure === 429 ? 2000 : failure.retryAfterMs, signal);
+                        if (!signal.aborted) throttledWorkers--;
+                    } else {
+                        result = handleDownloadHttpError(failure === 'unreadable' ? 503 : failure, item);
+                    }
+                    return;
+                }
+                const blob = transfer.value;
 
                 const save = d.audioPut(key, blob);
                 pendingSaves.add(save);
@@ -291,34 +310,11 @@ export function createDownloads(
                 totalBytes += blob.size;
                 result = {added: [key, blob.size]};
 
-            } catch (e) {
+            } catch {
                 if (signal.aborted) return;
-                if (e instanceof ProviderHttpError) {
-                    result = handleDownloadHttpError(e.status, item);
-                    return;
-                }
-                if (e instanceof MediaUnavailableError) {
-                    result = {unavailable: key};
-                    logError(`download: no URL for ${key}`);
-                    return;
-                }
-                const msg = errorMessage(e);
-                if (msg.includes('timeout') || msg.includes('abort')) {
-                    lastError = msg;
-                    const target = d.provideEvidenceFromError(e, `downloads:timeout-or-abort:${key}`);
-                    log(`downloads: evidence from error reason=timeout-or-abort key=${key} -> ${target}`);
-                    logError(`download: connectivity lost (${errorDetail(e)}) → ${target}`);
-                } else if (e instanceof MediaTransientError || msg.includes('fetch') || msg.includes('network')) {
-                    // Transient network error: evidence owner maps to no-evidence/not-online.
-                    queue.push(item);
-                    const target = d.provideEvidenceFromError(e, `downloads:transient-network:${key}`);
-                    log(`downloads: evidence from error reason=transient-network key=${key} -> ${target}`);
-                    const cause = e instanceof MediaTransientError ? e.cause ?? e : e;
-                    logError(`download: transient network error for ${key}: ${errorDetail(cause)} → ${target}`);
-                } else {
-                    lastError = msg;
-                    logError(`download error for ${key}: ${errorDetail(e)}`);
-                }
+                dirty = true;
+                lastError = 'Could not download the recording.';
+                logError(`download: unexpected failure for ${key}`);
             } finally {
                 if (!signal.aborted) {
                     activeDownloads--;
@@ -341,37 +337,21 @@ export function createDownloads(
         })();
     }
 
-    /** Process statuses from metadata and signed content with the same queue policy.
-     * The auth wrapper also reconciles Graph evidence before returning its response.
-     * Timeout and 401 handling updates evidence for either request. */
+    /** Signed content bypasses Graph auth. Publish its status before the worker pumps again. */
     function handleDownloadHttpError(status: number, item: QueueItem): {unavailable: string} | undefined {
-        if (status === 429 || status === 500 || status === 502 || status === 503) {
-            // Transient: push to back of queue for retry
-            queue.push(item);
-            logError(`download: ${status} for ${item.driveId}:${item.itemId}, retrying later`);
-        } else if (status === 408 || status === 504) {
-            // Timeout: classify evidence via the shared utility
-            lastError = `HTTP ${status}`;
-            const prevEvidence = d.getEvidence();
-            const target = d.provideEvidenceFromHttpStatus(status, `downloads:http:${status}`);
-            if (target !== prevEvidence) {
-                log(`downloads: evidence from status status=${status} -> ${target}`);
-            }
-            logError(`download: ${status}, pausing downloads`);
-        } else if (status === 401) {
-            // Auth failure
+        if (status === 401) {
+            // A successful reconnect rebuilds the inventory, including this recording.
+            dirty = true;
             lastError = 'Authentication failed';
-            const prevEvidence = d.getEvidence();
-            const target = d.provideEvidenceFromHttpStatus(status, `downloads:http:${status}`);
-            if (target !== prevEvidence) {
-                log(`downloads: evidence from status status=${status} -> ${target}`);
-            }
-            logError(`download: 401, signed out`);
+        } else if (status === 408 || status === 500 || status === 502 || status === 503 || status === 504) {
+            queue.push(item);
+            if (status === 408 || status === 504) lastError = `HTTP ${status}`;
         } else {
-            // Other (including 404): remove from queue
             logError(`download: ${status} for ${item.driveId}:${item.itemId}, removing`);
             return {unavailable: `${item.driveId}:${item.itemId}`};
         }
+        d.provideEvidenceFromHttpStatus(status, `downloads:http:${status}`);
+        logError(`download: ${status} for ${item.driveId}:${item.itemId}, retrying later`);
     }
 
     // -- Helpers -------------------------------------------------------------

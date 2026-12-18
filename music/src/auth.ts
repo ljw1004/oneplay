@@ -23,13 +23,14 @@
  *   iOS PWAs due to third-party cookie blocking.
  *
  * INVARIANT: CLIENT_ID and GRAPH_SCOPES never change across the lifetime of a session.
- * INVARIANT: AUTH_REFRESH_SIGNAL prevents concurrent 401-refresh races (thundering herd).
+ * INVARIANT: One shared renewal prevents concurrent 401-refresh races (thundering herd).
  * INVARIANT: oneplay_music_auth_lineage_time tracks when tokens were last refreshed via redirect.
  * INVARIANT: oneplay_music_redirect_attempt prevents redirect loops (cooldown check).
  * INVARIANT: oneplay_music_redirect_result records if auto-redirect got interaction_required.
  * INVARIANT: evidence transitions are no-ops on same-state (no spurious onChange).
  */
 
+import type { Result } from './provider.js';
 import { log, logError } from './logger.js';
 
 // ---------------------------------------------------------------------------
@@ -54,31 +55,24 @@ export type AuthFetch = (
     options?: AuthFetchOptions,
 ) => Promise<Response>;
 
-/** Report body-read failures with the operation and HTTP status. Preserve intentional cancellation. */
-export async function readGraphText(response: Response, operation: string): Promise<string> {
-    return response.text().catch((error): never => {
-        if (isAbortError(error)) throw error;
-        throw new Error(`${operation}: body unreadable status=${response.status}`);
-    });
+/** Never pass parser errors or response bytes into diagnostics. A broken
+ * stream may recover on wake. Invalid data needs ordinary failure handling. */
+async function readGraphTextResult(response: Response, operation: string): Promise<Result<string, 'unreadable'>> {
+    try { return {ok: true, value: await response.text()}; }
+    catch {
+        logError(`${operation}: body unreadable status=${response.status}`);
+        return {ok: false, error: 'unreadable'};
+    }
 }
 
-/** JSON parser errors can quote a signed URL or token. Report only the operation and HTTP status. */
-export async function readGraphJson(response: Response, operation: string): ReturnType<Response['json']> {
-    const text = await readGraphText(response, operation);
-    try { return JSON.parse(text); }
-    catch { throw new Error(`${operation}: invalid JSON status=${response.status}`); }
-}
-
-/** True when a thrown value represents intentional cancellation. */
-export const isAbortError = (e: unknown): boolean =>
-    e instanceof Error && e.name === 'AbortError';
-
-/** Creates an AbortError in environments with/without DOMException support. */
-function createAbortError(): Error {
-    if (typeof DOMException === 'function') return new DOMException('Aborted', 'AbortError');
-    const err = new Error('Aborted');
-    err.name = 'AbortError';
-    return err;
+export async function readGraphJsonResult(response: Response, operation: string): Promise<Result<any, 'unreadable' | 'invalid'>> {
+    const text = await readGraphTextResult(response, operation);
+    if (!text.ok) return text;
+    try { return {ok: true, value: JSON.parse(text.value)}; }
+    catch {
+        logError(`${operation}: invalid JSON status=${response.status}`);
+        return {ok: false, error: 'invalid'};
+    }
 }
 
 /**
@@ -91,7 +85,7 @@ function createAbortError(): Error {
  * @param online    — navigator.onLine (reliable negative signal)
  */
 export function classifyEvidence(status: number, signedIn: boolean, online: boolean): EvidenceState {
-    if (status < 500) return signedIn ? 'evidence:signed-in' : 'evidence:signed-out';
+    if (status < 500 && status !== 408) return signedIn ? 'evidence:signed-in' : 'evidence:signed-out';
     return online ? 'no-evidence' : 'evidence:not-online';
 }
 
@@ -117,12 +111,9 @@ export interface Auth {
     ): EvidenceState;
     /** Classifies evidence from an HTTP status and transitions auth evidence. */
     provideEvidenceFromHttpStatus(status: number, reason: string): EvidenceState;
-    /** Classifies evidence from an operational error and transitions auth evidence
-     *  for network/timeout-style failures. */
-    provideEvidenceFromError(error: unknown, reason: string): EvidenceState;
     /** True if we have a plausible access token in localStorage.
      *  INVARIANT: signOut() writes sentinels starting with "null:" (e.g. "null: logged out ...").
-     *  Failed 4xx refresh also sentinels (e.g. "null: 401 failed to refresh - ...").
+     *  A rejected grant also sentinels (e.g. "null: 401 failed to refresh - ...").
      *  Transient/5xx failures do NOT sentinel — tokens may still be valid on retry.
      *  startsWith('null') correctly identifies intentionally invalidated tokens. */
     isSignedIn(): boolean;
@@ -181,18 +172,27 @@ const timeoutResponse = (timeoutMs: number): Response =>
         statusText: 'Request timed out',
     });
 
+/** Graph and CDN Retry-After can be delta seconds or an HTTP date.
+ * Bound the delay to the largest signed timer value to avoid overflow. */
+export function retryAfterMs(headers: Headers): number | undefined {
+    const after = headers.get('Retry-After');
+    if (!after) return;
+    const delay = /^\d+$/.test(after) ? Number(after) * 1000 : Date.parse(after) - Date.now();
+    if (delay >= 0) return Math.min(delay, 2_147_483_647);
+}
+
 /** Awaitable delay that can be canceled by an AbortSignal. */
 export async function waitForMsWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
     if (!signal) {
         await new Promise<void>((resolve) => setTimeout(resolve, ms));
         return;
     }
-    if (signal.aborted) throw createAbortError();
+    signal.throwIfAborted();
     await new Promise<void>((resolve, reject) => {
         const onAbort = () => {
             clearTimeout(timeoutId);
             signal.removeEventListener('abort', onAbort);
-            reject(createAbortError());
+            reject(signal.reason);
         };
         const timeoutId = setTimeout(() => {
             signal?.removeEventListener('abort', onAbort);
@@ -207,108 +207,54 @@ export async function waitForMsWithAbort(ms: number, signal?: AbortSignal): Prom
  * - preserves caller AbortError semantics (throws AbortError),
  * - returns synthetic timeout responses for timeoutMs expirations,
  * - converts other thrown exceptions into synthetic 503 responses,
- * - retries on 429 (2 s delay) and 503 (10 s delay) when retryOn429 is true.
+ * - when enabled, allows up to three attempts on 429 or 503, including transport loss.
  */
 async function myFetch(url: string, retryOn429: boolean, options?: AuthFetchOptions): Promise<Response> {
-    const timeoutMs = options?.timeoutMs;
-    const requestInit: RequestInit = options ? (() => {
-        const { timeoutMs: _timeoutMs, ...rest } = options;
-        return rest;
-    })() : {};
-    const callerSignal = requestInit.signal ?? undefined;
-    while (true) {
-        if (callerSignal?.aborted) throw createAbortError();
-        let timedOut = false;
-        const mergedController = new AbortController();
-        // A Response body may still be streaming after fetch returns its headers.
-        // Preserve the caller's signal on that stream for the lifetime of the body.
-        const fetchSignal = callerSignal && timeoutMs !== undefined
-            ? AbortSignal.any([callerSignal, mergedController.signal])
-            : callerSignal ?? mergedController.signal;
-        const timeoutId = timeoutMs === undefined ? undefined : setTimeout(() => {
-            timedOut = true;
-            mergedController.abort();
-        }, timeoutMs);
+    const {timeoutMs, ...init} = options ?? {};
+    const caller = init.signal ?? undefined;
+    for (let attempt = 1; ; attempt++) {
+        caller?.throwIfAborted();
+        const timer = new AbortController();
+        // A body can still be streaming long after the headers arrive.
+        const signal = caller ? AbortSignal.any([caller, timer.signal]) : timer.signal;
+        const timeout = timeoutMs === undefined ? undefined : setTimeout(() => timer.abort(), timeoutMs);
+        let response: Response;
         try {
-            const r = await fetch(url, { ...requestInit, signal: fetchSignal });
-            if (timeoutId !== undefined) clearTimeout(timeoutId);
-            if ((r.status !== 429 && r.status !== 503) || !retryOn429) return r;
-            log(`${r.status}: will retry request`);
-            await waitForMsWithAbort(r.status === 429 ? 2000 : 10000, callerSignal);
-        } catch (e) {
-            if (timeoutId !== undefined) clearTimeout(timeoutId);
-            if (isAbortError(e)) {
-                if (timedOut && !callerSignal?.aborted) return timeoutResponse(timeoutMs ?? 0);
-                throw e;
-            }
-            return errorResponse();
+            response = await fetch(url, {...init, signal});
+        } catch {
+            caller?.throwIfAborted();
+            response = timer.signal.aborted ? timeoutResponse(timeoutMs!) : errorResponse();
+        } finally {
+            clearTimeout(timeout);
         }
+        caller?.throwIfAborted();
+        const status = response.status;
+        if (!retryOn429 || attempt === 3 || (status !== 429 && status !== 503)) return response;
+        const delay = retryAfterMs(response.headers) ?? (status === 429 ? 2000 : 10000);
+        // A long throttle must not hold an interactive grant open indefinitely.
+        if (delay > 45_000) return response;
+        log(`${status}: will retry request`);
+        await waitForMsWithAbort(delay, caller);
     }
 }
-
-// ---------------------------------------------------------------------------
-// Thundering-herd prevention for concurrent 401 refreshes
-// ---------------------------------------------------------------------------
-
-/**
- * A simple signal: one caller sets willSomeoneSignal=true, does the refresh,
- * then calls signal(). Other callers seeing willSomeoneSignal=true just wait().
- */
-class AuthRefreshSignal {
-    public willSomeoneSignal = false;
-    private waiting: Array<{
-        resolve: () => void;
-        reject: (e: Error) => void;
-        signal?: AbortSignal;
-        onAbort?: () => void;
-    }> = [];
-
-    /** Blocks until signal() is called. Only call when willSomeoneSignal is true. */
-    wait(signal?: AbortSignal): Promise<void> {
-        if (signal?.aborted) return Promise.reject(createAbortError());
-        return new Promise((resolve, reject) => {
-            const waiter: {
-                resolve: () => void;
-                reject: (e: Error) => void;
-                signal?: AbortSignal;
-                onAbort?: () => void;
-            } = { resolve, reject, signal, onAbort: undefined };
-            if (signal) {
-                waiter.onAbort = () => {
-                    this.waiting = this.waiting.filter((w) => w !== waiter);
-                    signal.removeEventListener('abort', waiter.onAbort!);
-                    reject(createAbortError());
-                };
-                signal.addEventListener('abort', waiter.onAbort, { once: true });
-            }
-            this.waiting.push(waiter);
-        });
-    }
-
-    /** Resolves all waiters and resets the flag. */
-    signal(): void {
-        this.willSomeoneSignal = false;
-        this.waiting.forEach((w) => {
-            if (w.signal && w.onAbort) w.signal.removeEventListener('abort', w.onAbort);
-            w.resolve();
-        });
-        this.waiting = [];
-    }
-}
-
-const AUTH_REFRESH_SIGNAL = new AuthRefreshSignal();
 
 // ---------------------------------------------------------------------------
 // Token exchange
 // ---------------------------------------------------------------------------
 
-/**
- * Exchanges an authorization code + PKCE verifier for tokens.
- * Returns {accessToken, refreshToken} on success, or an error string.
- */
-const exchangeCodeForToken = async (
-    code: string, codeVerifier: string
-): Promise<{ accessToken: string; refreshToken: string } | string> => {
+type Tokens = { accessToken: string; refreshToken: string };
+
+/** Both grants require the complete pair before touching durable credentials. */
+async function readTokens(response: Response): Promise<Tokens | undefined> {
+    const body = await readGraphJsonResult(response, 'token grant');
+    if (!body.ok) return;
+    const accessToken = body.value?.access_token;
+    const refreshToken = body.value?.refresh_token;
+    if (typeof accessToken !== 'string' || !accessToken || typeof refreshToken !== 'string' || !refreshToken) return;
+    return { accessToken, refreshToken };
+}
+
+async function exchangeCodeForToken(code: string, codeVerifier: string): Promise<Result<Tokens, string>> {
     log(`exchangeCodeForToken: redirect_uri=${redirectUri()}`);
     const r = await myFetch(TOKEN_URL, true, {
         method: 'POST',
@@ -322,20 +268,10 @@ const exchangeCodeForToken = async (
         }).toString(),
         timeoutMs: 10000,
     });
-    if (!r.ok) {
-        if (r.status === 504) return 'exchangeCodeForToken: timeout';
-        return `exchangeCodeForToken: HTTP ${r.status}`;
-    }
-    const data = await r.json().catch((e: unknown) => e);
-    if (data instanceof Error) return 'exchangeCodeForToken: parse invalid JSON';
-    if (typeof data !== 'object' || data === null) return 'exchangeCodeForToken: parse non-object token response';
-    const accessToken = (data as { access_token?: unknown }).access_token;
-    const refreshToken = (data as { refresh_token?: unknown }).refresh_token;
-    if (typeof accessToken !== 'string' || typeof refreshToken !== 'string') {
-        return 'exchangeCodeForToken: parse missing access_token or refresh_token';
-    }
-    return { accessToken, refreshToken };
-};
+    if (!r.ok) return {ok: false, error: r.status === 504 ? 'exchangeCodeForToken: timeout' : `exchangeCodeForToken: HTTP ${r.status}`};
+    const tokens = await readTokens(r);
+    return tokens ? {ok: true, value: tokens} : {ok: false, error: 'exchangeCodeForToken: parse invalid token response'};
+}
 
 // ---------------------------------------------------------------------------
 // Factory
@@ -362,100 +298,91 @@ export function createAuth(): Auth {
 
     // -- Internal authFetch (the raw implementation, without evidence) -------
 
-    /**
-     * Authenticated fetch wrapper. Adds Bearer token from localStorage.
-     * On 401: attempts refresh_token flow. If refresh fails with 4xx,
-     * sentinels the tokens and returns the failure. No redirect from
-     * within authFetch — it would be too disruptive mid-operation.
-     * Uses AUTH_REFRESH_SIGNAL to prevent concurrent refresh attempts.
-     */
-    async function rawAuthFetch(url: string, retryOn429: boolean, options?: AuthFetchOptions): Promise<Response> {
+    // Waiters share the outcome as well as the request. A failed renewal must
+    // never send a second caller back to Graph with the same expired token.
+    let renewal: Promise<Response | undefined> | undefined;
+
+    /** Undefined admits a retry with the new token. Never forward a token response body. */
+    async function renewCredentials(signal: AbortSignal): Promise<Response | undefined> {
+        const token = localStorage.getItem('refresh_token');
+        if (!token || token.startsWith('null')) return new Response(null, {status: 401});
+        const response = await myFetch(TOKEN_URL, false, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+                client_id: CLIENT_ID, refresh_token: token, grant_type: 'refresh_token', scope: GRAPH_SCOPES,
+            }).toString(),
+            signal,
+        });
+        const tokens = response.ok ? await readTokens(response) : undefined;
+        signal?.throwIfAborted();
+        // Logout or a newer connection may have committed while the body was pending.
+        if (localStorage.getItem('refresh_token') !== token) return errorResponse();
+        if (!tokens) {
+            const status = response.status;
+            logError(`token refresh failed status=${status}`);
+            if (status === 400 || status === 401 || status === 403) {
+                const sentinel = `null: ${status} failed to refresh`;
+                localStorage.setItem('access_token', sentinel);
+                localStorage.setItem('refresh_token', sentinel);
+                return new Response(null, {status: 401});
+            }
+            // The token endpoint has no knowledge of the requested item.
+            // Its 404, for example, must never establish a missing document.
+            if (status === 408 || status === 504) return new Response(null, {status: 504});
+            const after = response.headers.get('Retry-After');
+            return new Response(null, {status: status === 429 ? 429 : 503,
+                headers: after === null ? {} : {'Retry-After': after}});
+        }
+        localStorage.setItem('access_token', tokens.accessToken);
+        localStorage.setItem('refresh_token', tokens.refreshToken);
+        localStorage.removeItem('oneplay_music_redirect_attempt');
+        localStorage.removeItem('oneplay_music_redirect_result');
+        log('refreshed!');
+    }
+
+    /** A cancelled waiter leaves the shared renewal and other callers alone. */
+    async function rawAuthFetch(url: string, retryOn429: boolean, options: AuthFetchOptions & {signal: AbortSignal}): Promise<Response> {
         /** Makes the actual request with the current access_token. */
         const doFetch = (): Promise<Response> => {
             const accessToken = localStorage.getItem('access_token');
             if (!accessToken || accessToken.startsWith('null')) {
                 return Promise.resolve(new Response('Unauthorized: no access_token', { status: 401, statusText: 'Unauthorized' }));
             }
-            const opts: AuthFetchOptions = options ? { ...options } : {};
-            opts.headers = new Headers(opts.headers);
-            opts.headers.set('Authorization', `Bearer ${accessToken}`);
-            return myFetch(url, retryOn429, opts);
+            const headers = new Headers(options.headers);
+            headers.set('Authorization', `Bearer ${accessToken}`);
+            return myFetch(url, retryOn429, {...options, headers});
         };
 
-        // If someone else is already refreshing, wait for them, then try
-        if (AUTH_REFRESH_SIGNAL.willSomeoneSignal) {
-            await AUTH_REFRESH_SIGNAL.wait(options?.signal ?? undefined);
-            return doFetch();
+        const {signal} = options;
+        signal.throwIfAborted();
+        if (!renewal) {
+            const token = localStorage.getItem('access_token');
+            const response = await doFetch();
+            if (response.status !== 401) return response;
+            if (localStorage.getItem('access_token') !== token) return doFetch();
+            if (!renewal) {
+                // Account retirement cancels the grant. Disconnecting one share
+                // cancels only that waiter, even if it requested renewal first.
+                const deadline = AbortSignal.timeout(30_000);
+                renewal = renewCredentials(AbortSignal.any([libraryRequests.signal, deadline]))
+                    .catch(() => deadline.aborted ? timeoutResponse(30_000) : errorResponse())
+                    .finally(() => { renewal = undefined; });
+            }
         }
-
-        const r = await doFetch();
-        if (r.status !== 401) return r;
-
-        // Got a 401 — maybe someone else started refreshing while we were fetching
-        if (AUTH_REFRESH_SIGNAL.willSomeoneSignal) {
-            await AUTH_REFRESH_SIGNAL.wait(options?.signal ?? undefined);
-            return doFetch();
-        }
-
-        // We'll do the refresh ourselves
-        AUTH_REFRESH_SIGNAL.willSomeoneSignal = true;
+        signal.throwIfAborted();
+        let abort!: () => void;
+        const cancelled = new Promise<never>((_, reject) => {
+            abort = () => reject(signal.reason);
+            signal.addEventListener('abort', abort, {once: true});
+        });
         try {
-            // Try refresh_token grant. If it fails with 4xx, sentinel and return.
-            // No iframe/redirect fallback — auto-redirect is orchestrated by
-            // index.ts at startup, not mid-operation.
-            const refreshToken = localStorage.getItem('refresh_token');
-            if (!refreshToken || refreshToken.startsWith('null')) {
-                return r; // no refresh token available
-            }
-
-            log('attempting refresh via refresh_token');
-            const refreshResult = await myFetch(TOKEN_URL, false, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: new URLSearchParams({
-                    client_id: CLIENT_ID,
-                    refresh_token: refreshToken,
-                    grant_type: 'refresh_token',
-                    scope: GRAPH_SCOPES,
-                }).toString(),
-                signal: options?.signal,
-            });
-
-            if (localStorage.getItem('refresh_token') !== refreshToken) return r;
-            if (!refreshResult.ok) {
-                // Only sentinel tokens on client errors (4xx). Server errors (5xx)
-                // and transient failures should not force sign-out — the refresh
-                // token may still be valid on retry.
-                if (refreshResult.status >= 400 && refreshResult.status < 500) {
-                    const sentinel = `null: ${refreshResult.status} failed to refresh`;
-                    logError(`token refresh failed (4xx, sentineling): ${refreshResult.status}`);
-                    localStorage.setItem('access_token', sentinel);
-                    localStorage.setItem('refresh_token', sentinel);
-                } else {
-                    logError(`token refresh failed (transient): ${refreshResult.status}`);
-                }
-                return refreshResult;
-            }
-
-            log('refreshed!');
-            const tokenData = await readGraphJson(refreshResult, 'refresh token');
-            // Logout or a newer connection may have committed while the body was pending.
-            if (localStorage.getItem('refresh_token') !== refreshToken) return r;
-            localStorage.setItem('access_token', tokenData.access_token);
-            localStorage.setItem('refresh_token', tokenData.refresh_token);
-            // Successful refresh proves tokens are valid — clear auto-redirect
-            // cooldown and interaction_required so future auto-redirects aren't
-            // blocked by stale state from a prior failed attempt.
-            localStorage.removeItem('oneplay_music_redirect_attempt');
-            localStorage.removeItem('oneplay_music_redirect_result');
-        } catch (e) {
-            if (isAbortError(e)) throw e;
-            return errorResponse();
+            const failure = await Promise.race([renewal, cancelled]);
+            signal.throwIfAborted();
+            return failure?.clone() ?? doFetch();
         } finally {
-            AUTH_REFRESH_SIGNAL.signal();
+            signal.removeEventListener('abort', abort);
         }
-
-        return doFetch();
     }
 
     // -- The Auth object ----------------------------------------------------
@@ -465,6 +392,7 @@ export function createAuth(): Auth {
             const admitted = libraryRequests.signal;
             admitted.throwIfAborted();
             const signal = options?.signal ? AbortSignal.any([options.signal, admitted]) : admitted;
+            signal.throwIfAborted();
             const onlineBeforeFetch = navigator.onLine;
             const evidenceBeforeFetch = auth.reconcileEvidenceFromNavigator(
                 'authFetch:init',
@@ -476,7 +404,7 @@ export function createAuth(): Auth {
                 return offlineResponse;
             }
             const r = await rawAuthFetch(url, retryOn429, {...options, signal});
-            admitted.throwIfAborted();
+            signal.throwIfAborted();
             auth.provideEvidenceFromHttpStatus(r.status, 'authFetch');
             return r;
         },
@@ -513,21 +441,6 @@ export function createAuth(): Auth {
             if (state !== prev) {
                 log(`evidence: status classify reason=${reason} status=${status} -> ${state}`);
             }
-            return state;
-        },
-
-        provideEvidenceFromError(error, reason) {
-            const message = error instanceof Error ? error.message : String(error);
-            const lower = message.toLowerCase();
-            const isNetworkLike = lower.includes('timeout')
-                || lower.includes('network')
-                || lower.includes('fetch')
-                || lower.includes('failed to fetch')
-                || lower.includes('abort');
-            if (!isNetworkLike) return auth.getEvidence();
-            const state: EvidenceState = navigator.onLine ? 'no-evidence' : 'evidence:not-online';
-            auth.transition(state);
-            log(`evidence: error classify reason=${reason} -> ${state}`);
             return state;
         },
 
@@ -576,27 +489,19 @@ export function createAuth(): Auth {
             const authResult = code === null ? undefined : await (async () => {
                 const codeVerifier = sessionStorage.getItem('code_verifier');
                 sessionStorage.removeItem('code_verifier');
-                if (!codeVerifier) return 'exchangeCodeForToken: missing code_verifier';
+                if (!codeVerifier) return {ok: false, error: 'exchangeCodeForToken: missing code_verifier'} as const;
                 return exchangeCodeForToken(code, codeVerifier);
             })();
 
             const isAutoRedirect = localStorage.getItem('oneplay_music_redirect_attempt') !== null;
 
-            if (typeof authResult === 'string') {
-                if (authResult.startsWith('exchangeCodeForToken: timeout')) {
-                    logError(`oauth redirect code exchange timeout: ${authResult}`);
-                } else if (authResult.startsWith('exchangeCodeForToken: HTTP')) {
-                    logError(`oauth redirect code exchange HTTP failure: ${authResult}`);
-                } else if (authResult.startsWith('exchangeCodeForToken: parse')) {
-                    logError(`oauth redirect code exchange parse failure: ${authResult}`);
-                } else {
-                    logError(`oauth redirect code exchange failure: ${authResult}`);
-                }
+            if (authResult && !authResult.ok) {
+                logError(`oauth redirect code exchange failure: ${authResult.error}`);
                 window.history.replaceState(null, '', window.location.pathname);
-                return { error: authResult };
+                return { error: authResult.error };
             } else if (authResult) {
-                localStorage.setItem('access_token', authResult.accessToken);
-                localStorage.setItem('refresh_token', authResult.refreshToken);
+                localStorage.setItem('access_token', authResult.value.accessToken);
+                localStorage.setItem('refresh_token', authResult.value.refreshToken);
                 // Record when tokens were last refreshed via redirect (lineage tracking).
                 // INVARIANT: oneplay_music_auth_lineage_time is checked by shouldAutoRedirect to
                 // skip re-auth when tokens are still fresh (>3hrs remaining of 24hr lifetime).

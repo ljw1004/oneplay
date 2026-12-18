@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { createAuth, isAbortError } from '../../src/auth.js';
+import { createOneDriveProvider } from '../../src/onedrive-provider.js';
+import { createAuth } from '../../src/auth.js';
 
 class MemoryStorage implements Storage {
     private readonly data = new Map<string, string>();
@@ -104,7 +105,7 @@ describe('auth cancellation semantics', () => {
             const req = auth.fetch('https://graph.microsoft.com/v1.0/me', false, { signal: controller.signal });
             await requestStarted;
             controller.abort();
-            await assert.rejects(req, (e: unknown) => isAbortError(e));
+            await assert.rejects(req, { name: 'AbortError' });
             assert.equal(transitionCount, 0);
             assert.equal(auth.getEvidence(), 'no-evidence');
         });
@@ -126,7 +127,7 @@ describe('auth cancellation semantics', () => {
             const req = auth.fetch('https://graph.microsoft.com/v1.0/me', true, { signal: controller.signal });
             await firstCall;
             controller.abort();
-            await assert.rejects(req, (e: unknown) => isAbortError(e));
+            await assert.rejects(req, { name: 'AbortError' });
             assert.equal(callCount, 1);
             assert.equal(auth.getEvidence(), 'no-evidence');
         });
@@ -186,7 +187,7 @@ describe('auth cancellation semantics', () => {
                 { signal: secondController.signal },
             );
             secondController.abort();
-            await assert.rejects(second, (e: unknown) => isAbortError(e));
+            await assert.rejects(second, { name: 'AbortError' });
             firstController.abort();
             await first;
         });
@@ -220,7 +221,7 @@ describe('auth cancellation semantics', () => {
             );
             await refreshStarted;
             controller.abort();
-            await assert.rejects(req, (e: unknown) => isAbortError(e));
+            await assert.rejects(req, { name: 'AbortError' });
             assert.equal(localStorage.getItem('access_token'), 'test-access-token');
             assert.equal(localStorage.getItem('refresh_token'), 'test-refresh-token');
         });
@@ -298,4 +299,100 @@ it('preserves caller abort on a response body after headers arrive', async () =>
         assert.equal(streamSignal?.aborted, true);
         await assert.rejects(response.text(), { name: 'AbortError' });
     });
+});
+
+it('shares transient grant failures without retrying a stale token or erasing credentials', async () => {
+    for (const response of [new Response(null, {status: 408}), new Response(null, {status: 429}),
+        new Response('invalid'), Response.json({access_token: 'partial'}), Response.json(null)]) {
+        await withAuthTestEnv(true, async ({ localStorage }) => {
+            let requests = 0;
+            let start!: () => void;
+            const started = new Promise<void>(resolve => { start = resolve; });
+            let finish!: (r: Response) => void;
+            const grant = new Promise<Response>(resolve => { finish = resolve; });
+            globalThis.fetch = async url => {
+                requests++;
+                if (String(url).includes('/token')) { start(); return grant; }
+                return new Response(null, {status: 401});
+            };
+            const auth = createAuth();
+            const first = auth.fetch('me', false);
+            await started;
+            const second = auth.fetch('me', false);
+            finish(response);
+            assert.deepEqual((await Promise.all([first, second])).map(r => r.status), Array(2).fill(response.ok ? 503 : response.status === 408 ? 504 : 429));
+            assert.equal(requests, 2);
+            assert.equal(localStorage.getItem('access_token'), 'test-access-token');
+            assert.equal(localStorage.getItem('refresh_token'), 'test-refresh-token');
+        });
+    }
+});
+
+it('a foreign abort with a live caller signal is transport loss', async () => {
+    await withAuthTestEnv(true, async () => {
+        globalThis.fetch = async () => { throw new DOMException('cancelled', 'AbortError'); };
+        assert.equal((await createAuth().fetch('me', false)).status, 503);
+    });
+});
+
+it('cancelling the first renewal waiter still lets a second request use the fresh grant', async () => {
+    await withAuthTestEnv(true, async () => {
+        let begin!: () => void;
+        const started = new Promise<void>(resolve => { begin = resolve; });
+        let finish!: (r: Response) => void;
+        const grant = new Promise<Response>(resolve => { finish = resolve; });
+        let renewals = 0;
+        globalThis.fetch = async (url, options) => {
+            if (String(url).includes('/token')) {
+                renewals++;
+                begin();
+                return grant;
+            }
+            return new Response(null, {status: new Headers(options?.headers).get('Authorization') === 'Bearer fresh' ? 200 : 401});
+        };
+        const auth = createAuth();
+        const controller = new AbortController();
+        const first = auth.fetch('me', false, {signal: controller.signal});
+        await started;
+        const second = auth.fetch('other', false);
+        controller.abort();
+        await assert.rejects(first, {name:'AbortError'});
+        finish(Response.json({access_token:'fresh',refresh_token:'renewed'}));
+        assert.equal((await second).status, 200);
+        assert.equal(renewals, 1);
+    });
+});
+
+it('token endpoint errors cannot confirm a missing or forbidden OneDrive document', async () => {
+    for (const [status, expected] of [[404, 503], [403, 401], [400, 401], [500, 503]]) {
+        await withAuthTestEnv(true, async () => {
+            globalThis.fetch = async url => new Response(null, {status: String(url).includes('/token') ? status : 401});
+            const auth = createAuth();
+            const result = await createOneDriveProvider(auth.fetch).documents.read('shares.json');
+            assert.deepEqual(result, {ok:false, error:expected});
+            assert.equal(auth.isSignedIn(), expected !== 401);
+        });
+    }
+});
+
+it('the opt-in wrapper gives real and synthetic 503 the same finite retries', async t => {
+    const delays: number[] = [];
+    t.mock.method(globalThis, 'setTimeout', (fn: () => void, ms: number) => {
+        delays.push(ms);
+        return setImmediate(fn);
+    });
+    for (const synthetic of [true, false]) {
+        await withAuthTestEnv(true, async () => {
+            let calls = 0;
+            globalThis.fetch = async () => {
+                calls++;
+                if (synthetic) throw new Error('401');
+                return new Response(null, {status: 503, statusText:'cancelled'});
+            };
+            const response = await createAuth().fetch('me', true);
+            assert.equal(response.status, 503);
+            assert.equal(calls, 3);
+            assert.deepEqual(delays.splice(0), [10000, 10000]);
+        });
+    }
 });

@@ -58,7 +58,7 @@ private struct PinManifest: Codable, Equatable {
     var allowsSource: (String) -> Bool = { _ in true }
     var allowsMediaKey: (String) -> Bool = { _ in true }
     private var publicMedia = false
-    var lookup: ((String, String, MediaLookup) async throws -> MediaLocation)?
+    var lookup: ((String, String, MediaLookup) async -> Result<MediaLocation, NativeAccountError>)?
     var completeKeys: Set<String> { Set(sizes.keys) }
     // Cached public pins can let the transfer itself test an uncertain route.
     private var canTransfer: Bool { evidence == "evidence:signed-in" || (publicMedia && evidence == "no-evidence") }
@@ -340,15 +340,30 @@ private struct PinManifest: Codable, Equatable {
     private func startLookup(_ key: String, retry: Bool) {
         let binding = manifest.binding
         resolving[key] = Task {
-            do {
-                let parts = key.split(separator: ":", maxSplits: 1)
-                guard parts.count == 2, let lookup else { throw NativeAccountError.invalidRequest }
-                let media = try await lookup(String(parts[0]), String(parts[1]), retry ? .fresh : .reuse())
-                try Task.checkCancellation()
-                guard manifest.binding == binding, eligible.contains(key), storage != nil else { return }
-                guard canTransfer else { resolving[key] = nil; return }
+            let parts = key.split(separator: ":", maxSplits: 1)
+            let result: Result<MediaLocation, NativeAccountError>
+            if parts.count == 2, let lookup {
+                result = await lookup(String(parts[0]), String(parts[1]), retry ? .fresh : .reuse())
+            } else { result = .failure(.invalidRequest) }
+            guard !Task.isCancelled, manifest.binding == binding else { return }
+            resolving[key] = nil
+            guard eligible.contains(key), storage != nil else { return }
+            switch result {
+            case .failure(let cause):
+                let message: String
+                switch cause {
+                case .transient, .timeout: message = publicMedia ? "Couldn’t reach the demo recording." : "Couldn’t reach OneDrive for this recording."
+                case .forbidden, .missingRecording: message = publicMedia ? "This demo recording is unavailable." : "This recording is unavailable to this account on OneDrive."
+                case .interactionRequired: message = "Sign in to OneDrive to download this recording."
+                default: message = publicMedia ? "Couldn’t open the demo recording." : "OneDrive didn’t provide download details for this recording."
+                }
+                failed(key, transient: cause.retryable, message: message)
+            case .success(let media):
+                guard canTransfer else { return }
                 let ticket = Ticket(binding: binding, key: key, size: media.size, version: media.etag, retry: retry)
-                let description = String(decoding: try JSONEncoder().encode(ticket), as: UTF8.self)
+                let description: String
+                do { description = String(decoding: try JSONEncoder().encode(ticket), as: UTF8.self) }
+                catch { failedToSave(key, error: error); return }
                 let task = session.downloadTask(with: media.url)
                 task.taskDescription = description
                 var admitted = tickets
@@ -356,27 +371,13 @@ private struct PinManifest: Codable, Equatable {
                 do { try storage?.save(admitted, "pin-transfers") }
                 catch {
                     task.cancel()
-                    resolving[key] = nil
                     failedToSave(key, error: error)
                     return
                 }
                 tickets = admitted
                 renew.remove(key)
                 running[key] = task
-                resolving[key] = nil
                 task.resume()
-            } catch {
-                guard !Task.isCancelled, manifest.binding == binding else { return }
-                resolving[key] = nil
-                let cause = NativeAccountError.classify(error)
-                let message: String
-                switch cause {
-                case .transient: message = publicMedia ? "Couldn’t reach the demo recording." : "Couldn’t reach OneDrive for this recording."
-                case .forbidden, .missingRecording: message = publicMedia ? "This demo recording is unavailable." : "This recording is unavailable to this account on OneDrive."
-                case .interactionRequired: message = "Sign in to OneDrive to download this recording."
-                default: message = publicMedia ? "Couldn’t open the demo recording." : "OneDrive didn’t provide download details for this recording."
-                }
-                failed(key, transient: cause == .transient, message: message)
             }
         }
     }

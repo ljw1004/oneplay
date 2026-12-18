@@ -201,9 +201,28 @@ it('discards a retired account proof, and releases a superseded failed denial on
     await assert.rejects(native.beginSourceProbe(root)(response('current'), false, () => true));
     const newer = native.beginSourceProbe(root);
     fail = false;
-    await assert.rejects(native.waitForPlaybackAccess(), /Waiting for confirmed playback access/);
+    assert.equal(await native.waitForPlaybackAccess(), false);
     await native.waitForPlaybackAccess(k => k !== root);
     assert.equal(await newer(response('current'), true, () => true), true);
     await native.waitForPlaybackAccess();
     assert.equal(revision, 1);
+});
+
+it('failed admissions preserve the prior account regardless of diagnostics', async () => {
+    for (const error of ['cancelled', 'wrongAccount', 'detached', 'libraryOpeningFailed']) {
+        const account = {driveID:'paired', evidence:'evidence:signed-in'};
+        const native = createNativeLibrary({async postMessage({op}) {
+            return op === 'state' ? account : {ok:false, error, message:'success'};
+        }});
+        await native.loadAccountState('state');
+        const result = await native.loadAccountState('signIn');
+        assert(!result.ok);
+        assert.equal(result.error, error);
+        assert.equal(native.state, account);
+    }
+});
+
+it('lost bridge replies with a live signal are transport failures, regardless of rejection text', async () => {
+    const native = createNativeLibrary({async postMessage() { throw new Error('cancelled'); }});
+    assert.equal((await native.fetch('me', false)).status, 503);
 });

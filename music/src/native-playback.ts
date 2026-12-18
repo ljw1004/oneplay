@@ -1,6 +1,6 @@
 import { cleanMediaSessionTitle } from './media-title.js';
 import { logCatch } from './logger.js';
-import type { NativeLibrary } from './native-library.js';
+import type { Admission, NativeLibrary } from './native-library.js';
 import { createPlaybackUi, timeString, type DrawerView } from './playback-ui.js';
 import type { FolderPath } from './tree.js';
 import type { LibraryQueue } from './tracks.js';
@@ -47,6 +47,7 @@ interface AcceptedPlay {
 
 interface PlaybackReply {
     readonly applied?: boolean;
+    readonly unavailableOffline?: boolean;
     readonly acceptedPlay?: AcceptedPlay;
     readonly sequence: number;
     readonly snapshot: NativeSample;
@@ -167,22 +168,25 @@ export function attachNativePlayback(native: NativeLibrary, footer: HTMLElement,
     }
 
     /** Defer a new spinner while a command is in flight. A rejected command keeps the current target's visible wait. */
-    async function applyAndPaint(action: string, args: Record<string, unknown>): Promise<PlaybackReply> {
+    async function applyAndPaint(action: string, args: Record<string, unknown>): Promise<Admission<PlaybackReply>> {
         const changesTarget = ['seek', 'skip', 'next', 'previous', 'play', 'pause', 'start'].includes(action);
         if (changesTarget) { targetCommands++; paintIndicators(); }
         try {
             if (['play', 'next', 'previous', 'seek', 'skip'].includes(action)) {
-                await native.waitForPlaybackAccess?.(root => {
+                const ready = await native.waitForPlaybackAccess?.(root => {
                     if (sample.sourceRootKey === root) return true; // A held song can be outside the revised queue.
                     if (projectedSources && projectedSources.session === sample.session) return projectedSources.roots.has(root);
                     const folderRoot = sample.folder?.[1];
                     return !folderRoot || folderRoot.startsWith('fav:') || folderRoot === root;
                 });
+                if (ready === false) return {ok:false, error:'forbidden'};
             }
             const debugRanges = !strip.hidden && ui.isExpanded() && !document.hidden;
-            const reply = await native.playback(action, {...args, debugRanges}) as PlaybackReply;
-            paint(reply, action);
-            return reply;
+            const reply = await native.playback(action, {...args, debugRanges});
+            const result: Admission<PlaybackReply> = action === 'start'
+                ? reply as Admission<PlaybackReply> : {ok: true, value: reply as PlaybackReply};
+            if (result.ok) paint(result.value, action);
+            return result;
         } finally {
             if (changesTarget) { targetCommands--; paintIndicators(); }
         }
@@ -197,7 +201,12 @@ export function attachNativePlayback(native: NativeLibrary, footer: HTMLElement,
 
     async function send(action: string, args: Record<string, unknown> = {}, drawerRevision?: number): Promise<void> {
         try {
-            const reply = await applyAndPaint(action, args);
+            const result = await applyAndPaint(action, args);
+            if (!result.ok) return showError('The player could not apply that command. Try again.');
+            const reply = result.value;
+            if (reply.unavailableOffline && args.item === sample.item && !wantsPlay(sample)) {
+                showError('This track isn’t available offline.');
+            }
             if (drawerRevision !== undefined && reply.applied && reply.acceptedPlay) {
                 updateDrawerForAcceptedPlay(reply.acceptedPlay, drawerRevision);
             }
@@ -229,7 +238,9 @@ export function attachNativePlayback(native: NativeLibrary, footer: HTMLElement,
             // Save in tap order. The command reply identifies the accepted favorite even if a
             // newer pushed snapshot has already painted a different folder or mode.
             modePicks = modePicks.then(async () => {
-                const reply = await applyAndPaint('cycleMode', {item});
+                const result = await applyAndPaint('cycleMode', {item});
+                if (!result.ok) return;
+                const reply = result.value;
                 if (reply.applied && reply.snapshot.folder && reply.snapshot.mode) {
                     await saveFavoriteMode?.(reply.snapshot.folder, reply.snapshot.mode);
                 }
@@ -280,13 +291,27 @@ export function attachNativePlayback(native: NativeLibrary, footer: HTMLElement,
         const commit = async (data: Record<string, unknown>) => {
             const connected = getConnected?.();
             if (connected) await native.syncPlaybackMembership(connected);
-            await native.waitForPlaybackAccess?.(root => tracks.some(t => t.sourceRootKey === root));
+            const ready = await native.waitForPlaybackAccess?.(root => tracks.some(t => t.sourceRootKey === root));
+            if (generation !== buildGeneration) return;
+            if (ready === false) {
+                if (action === 'revise') pendingRevision = true;
+                else showError('The player could not load this queue. Try again.');
+                return;
+            }
             // An immediate return to the playing favorite sees its accepted mode pick.
             if (action === 'start') await modePicks;
             if (generation !== buildGeneration) return;
             const settings = favoriteSettings?.(folder.folder);
-            const reply = await applyAndPaint(action, {...folder, favorite: settings?.favorite,
+            const result = await applyAndPaint(action, {...folder, favorite: settings?.favorite,
                 ...(action === 'start' && {mode: settings?.mode}), ...args, ...data});
+            if (!result.ok) {
+                if (generation === buildGeneration && result.error !== 'detached' && result.error !== 'cancelled') {
+                    showError(result.error === 'unavailableOffline' ? 'No offline tracks are available here.'
+                        : 'The player could not load this queue. Try again.');
+                }
+                return;
+            }
+            const reply = result.value;
             if (drawerRevision !== undefined && generation === buildGeneration && reply.acceptedPlay) {
                 updateDrawerForAcceptedPlay(reply.acceptedPlay, drawerRevision, deferredForegroundDrawer);
                 deferredForegroundDrawer = false;
@@ -298,7 +323,10 @@ export function attachNativePlayback(native: NativeLibrary, footer: HTMLElement,
                 projectedSources = {session, roots: new Set(tracks.map(t => t.sourceRootKey))};
             }
             if (action === 'revise' && reply.snapshot.session === args.session) {
-                if (reply.snapshot.fenced) throw new Error('Edit is still pending');
+                if (reply.snapshot.fenced) {
+                    pendingRevision = true;
+                    return;
+                }
                 if ((reply.snapshot.revision ?? 0) >= Number(args.revision)) {
                     pendingRevision = false;
                     publication?.resolve();
@@ -320,9 +348,10 @@ export function attachNativePlayback(native: NativeLibrary, footer: HTMLElement,
             if (generation === buildGeneration) await commit({build});
         } catch (error) {
             if (generation === buildGeneration) {
-                pendingRevision = action === 'revise';
-                showError(String(error).includes('unavailableOffline') ? 'No offline tracks are available here.' : 'The player could not load this queue. Try again.');
-                if (action === 'revise') throw new Error('Queue revision was not acknowledged');
+                if (action === 'revise') {
+                    pendingRevision = true;
+                    logCatch('queue revision')(error);
+                } else showError('The player could not load this queue. Try again.');
             }
         } finally {
             if (generation === buildGeneration && action === 'start') pendingSelection = undefined;
@@ -450,7 +479,7 @@ export function attachNativePlayback(native: NativeLibrary, footer: HTMLElement,
         const session = sample.session;
         const queue = await rebuild(sample.folder, sample.folderKey);
         if (refresh !== refreshGeneration || session !== sample.session) return;
-        if (!queue && pendingRevision) throw new Error('Waiting for the playlist’s source index');
+        // An unloaded source leaves the publication pending for the next projection.
         if (queue) await transfer(queue, 'revise', {session: sample.session, revision: ++issuedRevision});
     }
     return {

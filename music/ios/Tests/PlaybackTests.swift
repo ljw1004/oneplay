@@ -5,6 +5,33 @@ import os
 @testable import OnePlayMusic
 
 final class PlaybackTests: XCTestCase {
+    /// An OSStatus from a failed byte callback cannot establish that the recording was unreadable.
+    func testReadFailureWinsOverDecoderRejection() {
+        for reason in [PlaybackFailure.failed("unreadable"), .cancelled, .missingRecording] {
+            let result = MP3RangeDecoder.open(bytes: 65536) { _, _ in .failure(reason) }
+            guard case .failure(let failure) = result else { return XCTFail("Decoder accepted an empty stream") }
+            XCTAssertEqual(failure, reason)
+        }
+        for size: Int64 in [0, 65536] {
+            let invalid = MP3RangeDecoder.open(bytes: size) { _, count in .success(Data(count: count)) }
+            guard case .failure(.unreadable) = invalid else { return XCTFail("Expected a codec rejection") }
+        }
+    }
+
+    func testOnlyConfirmedInputErrorsCanSkipARecording() {
+        XCTAssertNil(MP3RangeDecoder.decoderFailure(noErr))
+        for status in [kAudioFileInvalidFileError, kAudioCodecBadDataError, kAudioFileUnsupportedDataFormatError] {
+            XCTAssertEqual(MP3RangeDecoder.decoderFailure(status), .unreadable)
+        }
+        var failures: [OSStatus] = [kAudio_MemFullError, kAudioFileUnspecifiedError, OSStatus.max]
+        #if os(iOS)
+        failures += [kAudioConverterErr_HardwareInUse, kAudioConverterErr_NoHardwarePermission]
+        #endif
+        for status in failures {
+            guard case .failed = MP3RangeDecoder.decoderFailure(status) else { return XCTFail("Unexpected skip for \(status)") }
+        }
+    }
+
     /// An early Next can have only the opening and final blocks resident. Use actual MPEG audio
     /// without a Xing/Info index and deny every read in between until the first PCM is audible.
     func testUnindexedMP3StartsWithOnlyOpeningAndTail() throws {
@@ -17,14 +44,14 @@ final class PlaybackTests: XCTestCase {
         let size = song.count
         let tail = (size - 1) / MediaRanges.block * MediaRanges.block
         var openingOnly = true
-        let decoder = try MP3RangeDecoder(bytes: Int64(size)) { offset, count in
+        let decoder = try MP3RangeDecoder.open(bytes: Int64(size)) { offset, count in
             let range = Int(offset)..<(Int(offset) + count)
             guard !openingOnly || range.upperBound <= MediaRanges.openingPrefix || range.lowerBound >= tail else {
-                throw PlaybackError("Read beyond the cached opening before playing")
+                return .failure(.failed("Read beyond the cached opening before playing"))
             }
-            return song.subdata(in: range)
-        }
-        let (first, final) = try decoder.decodePlaybackChunk(4 * 44_100, at: nil)
+            return .success(song.subdata(in: range))
+        }.get()
+        let (first, final) = try decoder.decodePlaybackChunk(4 * 44_100, at: nil).get()
         XCTAssertFalse(final)
         XCTAssertEqual(first.frameLength, 4 * 44_100)
         let samples = UnsafeBufferPointer(start: try XCTUnwrap(first.floatChannelData)[0], count: Int(first.frameLength))
@@ -32,7 +59,7 @@ final class PlaybackTests: XCTestCase {
         openingOnly = false
         var played = Int64(first.frameLength)
         while true {
-            let (pcm, final) = try decoder.decodePlaybackChunk(4 * 44_100, at: nil)
+            let (pcm, final) = try decoder.decodePlaybackChunk(4 * 44_100, at: nil).get()
             played += Int64(pcm.frameLength)
             if final {
                 XCTAssertGreaterThanOrEqual(pcm.frameLength, 6615 + 88)
@@ -66,22 +93,22 @@ final class PlaybackTests: XCTestCase {
     func testRenewalRequiresOriginalVersionAndSize() throws {
         let original = MediaLocation(url: URL(string: "https://example.test/one")!, etag: "graph-v1", size: 200)
         let nextURL = URL(string: "https://example.test/two")!
-        let ranges = try MediaRanges(original, speculative: true, trace: { _ in })
+        let ranges = try XCTUnwrap(MediaRanges(original, speculative: true, trace: { _ in }))
         ranges.promote()
         XCTAssertFalse(ranges.speculative)
         for changed in [MediaLocation(url: nextURL, etag: "graph-v2", size: 200),
                         MediaLocation(url: nextURL, etag: "graph-v1", size: 201)] {
-            let stale = try MediaRanges(original, speculative: false, trace: { _ in })
-            XCTAssertThrowsError(try stale.renewLocation { changed }) {
-                XCTAssertEqual($0.localizedDescription, "Recording changed during playback")
+            let stale = try XCTUnwrap(MediaRanges(original, speculative: false, trace: { _ in }))
+            guard case .failure(.failed) = stale.renewLocation(using: { .success(changed) }) else {
+                return XCTFail("A different recording was admitted")
             }
             XCTAssertNil(stale.admission)
-            XCTAssertThrowsError(try stale.read(0, 1)) { XCTAssertTrue($0 is CancellationError) }
+            XCTAssertEqual(stale.read(0, 1), .failure(.cancelled))
         }
-        try ranges.renewLocation { MediaLocation(url: nextURL, etag: original.etag, size: original.size) }
+        try ranges.renewLocation { .success(MediaLocation(url: nextURL, etag: original.etag, size: original.size)) }.get()
         XCTAssertEqual(ranges.specBytes, 0)
         ranges.cancel()
-        XCTAssertThrowsError(try ranges.read(0, 1)) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(ranges.read(0, 1), .failure(.cancelled))
     }
 
     func testImmutableMissingRecordingsDoNotRenew() throws {
@@ -91,11 +118,11 @@ final class PlaybackTests: XCTestCase {
         for path in ["missing", "gone"] {
             let location = MediaLocation(url: URL(string: "https://pin.test/" + path)!, etag: path,
                                          size: 512_000, immutable: true)
-            let reader = try MediaRanges(location, item: path, pool: pool, speculative: false, trace: { _ in }, renew: { _ in
+            let reader = try XCTUnwrap(MediaRanges(location, item: path, pool: pool, speculative: false, trace: { _ in }, renew: { _ in
                 XCTFail("An absent immutable recording has no URL to renew")
-                throw NativeAccountError.invalidRequest
-            })
-            XCTAssertThrowsError(try reader.read(0, 1)) { XCTAssertEqual($0 as? NativeAccountError, .missingRecording) }
+                return .failure(.failed("unexpected renewal"))
+            }))
+            XCTAssertEqual(reader.read(0, 1), .failure(.missingRecording))
             reader.cancelAndDrain()
         }
     }
@@ -116,13 +143,38 @@ final class PlaybackTests: XCTestCase {
                 pool.store(song.subdata(in: offset..<min(offset + MediaRanges.block, song.count)), for: file, at: Int64(offset))
             }
         }
-        let player = NativePlayback(pool: pool) { _, _, _, _ in media }
+        let player = NativePlayback(pool: pool) { _, _, _, _ in .success(media) }
         defer { player.stop() }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         let before = try await waitFor(player) { $0["state"] as? String == "playing" }
         XCTAssertLessThan(try XCTUnwrap(before["duration"] as? Double), 50)
         try player.apply("skip", item: try XCTUnwrap(before["item"] as? String), seconds: 50)
         _ = try await waitFor(player) { $0["path"] as? [String] == ["A"] && $0["state"] as? String == "playing" && ($0["position"] as? Double ?? 0) >= 50 }
+    }
+
+    func testOfflineAdmissionDoesNotReplaceQueueOrOpenMedia() {
+        let player = NativePlayback { _, _, _, _ in XCTFail("Unexpected lookup"); return .failure(.unavailable) }
+        player.setOfflineAvailability([])
+        let track = IndexedTrack(driveId: "drive", itemId: "item")
+        guard case .failure(.unavailableOffline) = player.start(tracks: [track], delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        else { return XCTFail("Expected an offline admission failure") }
+        XCTAssertNil(player.snapshot["item"])
+    }
+
+    func testOfflineResumeDeclinesOnlyTheCurrentItem() async throws {
+        let (player, tracks) = try liveQueue()
+        defer { player.stop() }
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
+        let sample = try await waitFor(player) { $0["state"] as? String == "playing" }
+        let item = try XCTUnwrap(sample["item"] as? String)
+        try player.apply("pause", item: item, seconds: nil)
+        player.setOfflineAvailability([])
+        guard case .failure(.ignored) = try player.applyFromPage("play", item: "stale", seconds: nil)
+        else { return XCTFail("A stale tap must be ignored") }
+        guard case .failure(.unavailableOffline) = try player.applyFromPage("play", item: item, seconds: nil)
+        else { return XCTFail("The current item has no offline copy") }
+        XCTAssertFalse(try player.applyRemote("play"))
+        XCTAssertEqual(player.snapshot["state"] as? String, "paused")
     }
 
     /// The Info frame count can overestimate the playable MP3 duration. Exercise a real zero-frame seek.
@@ -134,18 +186,18 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(Array(data[frames]), [0, 0, 1, 13])
         data.replaceSubrange(frames, with: [0, 0, 1, 25])
         let song = data
-        let decoder = try MP3RangeDecoder(bytes: Int64(song.count)) { start, count in
-            song.subdata(in: Int(start)..<Int(start)+count)
-        }
+        let decoder = try MP3RangeDecoder.open(bytes: Int64(song.count)) { start, count in
+            .success(song.subdata(in: Int(start)..<Int(start)+count))
+        }.get()
         let target = decoder.frames - 11_025 // 250 ms before the advertised end
-        XCTAssertEqual(try decoder.decode(44_100, at: target).frameLength, 0)
+        XCTAssertEqual(try decoder.decode(44_100, at: target).get().frameLength, 0)
         let pool = MediaPool()
         let media = MediaLocation(url: URL(string: "https://audio.test/short")!, etag: "v1", size: Int64(song.count))
         let tracks = ["A","B"].map { IndexedTrack(driveId: "d", itemId: $0, path: [$0]) }
         for track in tracks {
             pool.store(song, for: .init(drive: "d", item: track.itemId, version: media.etag, size: media.size), at: 0)
         }
-        let player = NativePlayback(pool: pool) { _,_,_,_ in media }
+        let player = NativePlayback(pool: pool) { _,_,_,_ in .success(media) }
         defer { player.stop() }
         func waitForState(_ state: String, track: String) async throws {
             let deadline = ContinuousClock.now + .seconds(5)
@@ -156,7 +208,7 @@ final class PlaybackTests: XCTestCase {
             }
             XCTFail("Expected \(state) on \(track), got \(player.snapshot)")
         }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         try await waitForState("playing", track: "A")
         let item = try XCTUnwrap(player.snapshot["item"] as? String)
         try player.apply("seek", item: item, seconds: Double(target) / 44_100)
@@ -172,8 +224,8 @@ final class PlaybackTests: XCTestCase {
         let tone = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "AudibleTail", withExtension: "mp3"))
         let song = try Data(contentsOf: tone)
         let size = Int64(song.count)
-        let decoder = try MP3RangeDecoder(bytes: size) { start, count in song.subdata(in: Int(start)..<Int(start)+count) }
-        let tail = try decoder.decode(882, at: decoder.frames - 882)
+        let decoder = try MP3RangeDecoder.open(bytes: size) { start, count in .success(song.subdata(in: Int(start)..<Int(start)+count)) }.get()
+        let tail = try decoder.decode(882, at: decoder.frames - 882).get()
         let samples = UnsafeBufferPointer(start: try XCTUnwrap(tail.floatChannelData)[0], count: Int(tail.frameLength))
         XCTAssertTrue(samples.contains { abs($0) > 0.5 })
         let duration = Double(decoder.frames) / 44_100
@@ -186,10 +238,10 @@ final class PlaybackTests: XCTestCase {
         let parkedItems = OSAllocatedUnfairLock(initialState: Set<String>())
         let player = NativePlayback(pool: pool) { _, item, _, _ in
             XCTAssertFalse(parkedItems.withLock { $0.contains(item) }, "Reopened the outgoing recording at EOF")
-            return media
+            return .success(media)
         }
         defer { player.stop() }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         func playingItem(_ track: IndexedTrack) async throws -> String {
             let deadline = ContinuousClock.now + .seconds(5)
             while ContinuousClock.now < deadline {
@@ -244,8 +296,8 @@ final class PlaybackTests: XCTestCase {
             pool.store(song, for: .init(drive: "d", item: track.itemId, version: media.etag, size: media.size), at: 0)
         }
         let player = NativePlayback(pool: pool) { _, _, lookup, _ in
-            if case .reuse(.some) = lookup { throw NativeAccountError.forbidden }
-            return media
+            if case .reuse(.some) = lookup { return .failure(.forbidden) }
+            return .success(media)
         }
         defer { player.stop() }
         func waitForState(_ state: String) async throws {
@@ -255,7 +307,7 @@ final class PlaybackTests: XCTestCase {
             }
             XCTAssertEqual(player.snapshot["state"] as? String, state)
         }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         try await waitForState("playing")
         let item = try XCTUnwrap(player.snapshot["item"] as? String)
         let duration = try XCTUnwrap(player.snapshot["duration"] as? Double)
@@ -269,7 +321,7 @@ final class PlaybackTests: XCTestCase {
     func testMediaAdmitsOnlyHTTPSWithoutEmbeddedCredentials() {
         for raw in ["http://example.test/raw", "https://user:password@example.test/raw", "file:///private/media.mp3"] {
             let source = MediaLocation(url: URL(string: raw)!, etag: "v1", size: 16)
-            XCTAssertThrowsError(try MediaRanges(source, speculative: true, trace: { _ in }))
+            XCTAssertNil(MediaRanges(source, speculative: true, trace: { _ in }))
         }
     }
 }
@@ -292,11 +344,11 @@ extension PlaybackTests {
         let player = NativePlayback(captureURL: capture) { _, item, _, _ in
             if item == "first" { await hold.hold(first) }
             else { second.fulfill() }
-            throw NativeAccountError.forbidden
+            return .failure(.forbidden)
         }
-        try player.start(tracks: [.init(driveId: "drive", itemId: "first")], delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: [.init(driveId: "drive", itemId: "first")], delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         await fulfillment(of: [first], timeout: 5)
-        try player.start(tracks: [.init(driveId: "drive", itemId: "second")], delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: [.init(driveId: "drive", itemId: "second")], delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         await fulfillment(of: [second], timeout: 3)
         await hold.release()
         try await player.stopAndDrain()
@@ -315,9 +367,9 @@ extension PlaybackTests {
         try FileManager.default.createDirectory(at: store.pinDirectory, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: tone, to: store.pinURL(track.fileKey))
         let capture = root.appendingPathComponent("capture.caf")
-        let player = NativePlayback(captureURL: capture) { _,_,_,_ in throw NativeAccountError.forbidden }
+        let player = NativePlayback(captureURL: capture) { _,_,_,_ in return .failure(.forbidden) }
         try player.restoreIfNeeded(from: store)
-        try player.start(tracks: [track, missing], delaySeconds: 0, nearEnd: true, forceRefresh: false)
+        _ = try player.start(tracks: [track, missing], delaySeconds: 0, nearEnd: true, forceRefresh: false).get()
         let deadline = ContinuousClock.now.advanced(by: .seconds(15))
         let deniedStatus = "OneDrive denied access to this recording"
         while player.status != deniedStatus && ContinuousClock.now < deadline {
@@ -335,7 +387,7 @@ extension PlaybackTests {
             return end-start
         }
         let denied = try audibleFrames(capture)
-        try player.start(tracks: [track], delaySeconds: 0, nearEnd: true, forceRefresh: false)
+        _ = try player.start(tracks: [track], delaySeconds: 0, nearEnd: true, forceRefresh: false).get()
         let referenceDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while !player.status.hasPrefix("Finished") && ContinuousClock.now < referenceDeadline {
             try await Task.sleep(for: .milliseconds(50))
@@ -359,7 +411,7 @@ extension PlaybackTests {
         let pool = MediaPool()
         let tracks = ["A", "B", "C"].map { IndexedTrack(driveId: "d", itemId: $0, path: ["Music", "List", $0], key: $0, sourceRootKey: "d") }
         for t in tracks { pool.store(bytes, for: .init(drive: "d", item: t.itemId, version: "v1", size: media.size), at: 0) }
-        return (NativePlayback(pool: pool, timerInterval: { _ in timer }) { _, _, _, _ in media }, tracks)
+        return (NativePlayback(pool: pool, timerInterval: { _ in timer }) { _, _, _, _ in .success(media) }, tracks)
     }
 
     private func waitFor(_ player: NativePlayback, _ matches: ([String: Any]) -> Bool) async throws -> [String: Any] {
@@ -370,7 +422,7 @@ extension PlaybackTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTFail("Timed out at \(player.snapshot)")
-        throw PlaybackError("Missing playback transition")
+        throw NSError(domain: "Missing playback transition", code: 1)
     }
 
     /// A streamed cover, a pinned cover, and an untagged successor exercise the
@@ -385,8 +437,8 @@ extension PlaybackTests {
         pool.store(tagged, for: .init(drive: "d", item: "stream", version: "v1", size: media.size), at: 0)
         let tracks = ["stream", "pin", "plain"].map { IndexedTrack(driveId: "d", itemId: $0, path: [$0], key: $0, sourceRootKey: "d") }
         let player = NativePlayback(pool: pool) { _, item, _, _ in
-            guard item == "stream" else { throw PlaybackError("Unexpected network lookup for pinned artwork") }
-            return media
+            guard item == "stream" else { XCTFail("Unexpected network lookup for pinned artwork"); return .failure(.unavailable) }
+            return .success(media)
         }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -398,7 +450,7 @@ extension PlaybackTests {
         let controls = SystemPlayback(player: player) {}
         player.onChange = { if !$0 { controls.publishNowPlaying() } }
         defer { player.onChange = nil; player.stop(); controls.publishNowPlaying() }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         let center = MPNowPlayingInfoCenter.default()
         let icon = try XCTUnwrap(NowPlayingArtwork.icon)
         for track in tracks {
@@ -425,7 +477,7 @@ extension PlaybackTests {
         defer { player.stop(); controls.publishNowPlaying() }
         var library = tracks
         library[0].album = "Comedy"
-        try player.start(tracks: library, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: library, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         let playing = try await waitFor(player) { ($0["position"] as? Double ?? 0) >= 0.25 }
         let original = try XCTUnwrap(playing["item"] as? String)
         XCTAssertEqual(AVAudioSession.sharedInstance().mode, .spokenAudio)
@@ -462,7 +514,7 @@ extension PlaybackTests {
     func testInterruptionRecommendationRespectsLaterIntent() async throws {
         let (player, tracks) = try liveQueue()
         defer { player.stop() }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         for outcome in ["decline", "pause", "disconnect", "toggle", "prepaused"] {
             XCTAssertTrue(try player.applyRemote("play"))
             _ = try await waitFor(player) { $0["state"] as? String == "playing" }
@@ -483,7 +535,7 @@ extension PlaybackTests {
     func testStoppedHardwareGraphRetainsItsPlayheadWithoutAPage() async throws {
         let (player, tracks) = try liveQueue()
         defer { player.stop() }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         let first = try await waitFor(player) { $0["state"] as? String == "playing" }
         let graph = try XCTUnwrap(player.engineForTesting)
         try await Task.sleep(for: .milliseconds(1150)) // No snapshot while the graph renders.
@@ -500,7 +552,7 @@ extension PlaybackTests {
     func testNavigationCannotExtendSleepDeadline() async throws {
         let (player, tracks) = try liveQueue(timer: .milliseconds(600))
         defer { player.stop() }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, initialMode: .timer)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, initialMode: .timer).get()
         _ = try await waitFor(player) { $0["state"] as? String == "playing" }
         player.handleOutputChange(.interruption(mayResume: true))
         try player.changeTimer("45m")
@@ -513,7 +565,7 @@ extension PlaybackTests {
     func testRemovedCurrentFinishesThenUsesSurvivingFormerNeighbor() async throws {
         let (player, tracks) = try liveQueue()
         defer { player.stop() }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         let a = try await waitFor(player) { $0["state"] as? String == "playing" }
         let session = try XCTUnwrap(a["session"] as? String)
         player.revise(session: session, revision: 1, folder: ["Music", "List"], tracks: [tracks[2], tracks[1]])
@@ -526,14 +578,15 @@ extension PlaybackTests {
         XCTAssertEqual(player.snapshot["path"] as? [String], tracks[2].path)
         XCTAssertTrue(try player.updateAccess(base: 0, connected: [], denied: ["d"]))
         XCTAssertNil(player.snapshot["item"])
-        XCTAssertThrowsError(try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false))
+        guard case .failure(.forbidden) = player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        else { return XCTFail("A denied root must remain blocked") }
     }
 
     /// Cancelling manual-only preparation at natural EOF must leave Next usable.
     func testManualOnlyPreparationRetiresAtNaturalEnd() async throws {
         let (player, tracks) = try liveQueue()
         defer { player.stop() }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, initialMode: .one)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, initialMode: .one).get()
         let playing = try await waitFor(player) { $0["state"] as? String == "playing" }
         let item = try XCTUnwrap(playing["item"] as? String)
         let duration = try XCTUnwrap(playing["duration"] as? Double)
@@ -549,8 +602,8 @@ extension PlaybackTests {
         let (player, tracks) = try liveQueue()
         defer { player.stop() }
         for mode in QueueMode.allCases {
-            try player.start(tracks: tracks, startIndex: mode == .repeat ? 2 : 0, delaySeconds: 0, nearEnd: false, forceRefresh: false,
-                             timer: "end-of-track", initialMode: mode)
+            _ = try player.start(tracks: tracks, startIndex: mode == .repeat ? 2 : 0, delaySeconds: 0, nearEnd: false, forceRefresh: false,
+                             timer: "end-of-track", initialMode: mode).get()
             let before = try await waitFor(player) { $0["state"] as? String == "playing" }
             XCTAssertEqual(before["advanced"] as? Bool, false)
             let item = try XCTUnwrap(before["item"] as? String)
@@ -570,7 +623,7 @@ extension PlaybackTests {
             case .shuffle: XCTAssertNotEqual(next["key"] as? String, "A")
             }
         }
-        try player.start(tracks: [tracks[0]], delaySeconds: 0, nearEnd: false, forceRefresh: false, initialMode: .repeat)
+        _ = try player.start(tracks: [tracks[0]], delaySeconds: 0, nearEnd: false, forceRefresh: false, initialMode: .repeat).get()
         let first = try XCTUnwrap(player.snapshot["item"] as? String)
         _ = try await waitFor(player) { $0["item"] as? String != first && $0["state"] as? String == "playing" }
         XCTAssertEqual(player.snapshot["advanced"] as? Bool, true)
@@ -581,13 +634,13 @@ extension PlaybackTests {
     func testSleepTimerPausesInPlaceAndRearmsOnPlay() async throws {
         let (player, tracks) = try liveQueue(timer: .milliseconds(500))
         defer { player.stop() }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, timer: "15m", initialMode: .timer)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, timer: "15m", initialMode: .timer).get()
         let first = try await waitFor(player) { $0["state"] as? String == "paused" }
         let time = try XCTUnwrap(first["position"] as? Double)
         XCTAssertGreaterThan(time, 0)
         XCTAssertEqual(first["naturalStopID"] as? Int, 1)
         let resume = try player.applyFromPage("play", item: try XCTUnwrap(first["item"] as? String), seconds: nil)
-        XCTAssertEqual(resume.play?.naturalStopID, 1)
+        XCTAssertEqual(try resume.get()?.naturalStopID, 1)
         let second = try await waitFor(player) { $0["state"] as? String == "paused" }
         XCTAssertGreaterThan(try XCTUnwrap(second["position"] as? Double), time)
         XCTAssertEqual(second["item"] as? String, first["item"] as? String)
@@ -599,7 +652,7 @@ extension PlaybackTests {
     func testFencedEndResumesOnCommittedRevisionWithNoPage() async throws {
         let (player, tracks) = try liveQueue()
         defer { player.stop() }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         let a = try await waitFor(player) { $0["state"] as? String == "playing" }
         let session = try XCTUnwrap(a["session"] as? String)
         let item = try XCTUnwrap(a["item"] as? String)
@@ -621,7 +674,7 @@ extension PlaybackTests {
         let (player, tracks) = try liveQueue()
         defer { player.stop() }
         let start = try XCTUnwrap(player.start(tracks: Array(tracks.prefix(2)), delaySeconds: 0, nearEnd: false,
-            forceRefresh: false, initialMode: .all))
+            forceRefresh: false, initialMode: .all).get())
         let incoming = try await waitFor(player) { $0["key"] as? String == "B" && $0["state"] as? String == "playing" }
         XCTAssertEqual(incoming["session"] as? String, start.session)
         XCTAssertEqual(incoming["targetRevision"] as? Int, start.targetRevision)
@@ -654,8 +707,8 @@ extension PlaybackTests {
         let (player, tracks) = try liveQueue()
         try player.restoreIfNeeded(from: store)
         let folder = ["Music", "fav:list"]
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false,
-                         folder: folder, folderKey: "list", initialMode: .repeat, favorite: "list")
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false,
+                         folder: folder, folderKey: "list", initialMode: .repeat, favorite: "list").get()
         let audible = try await waitFor(player) { $0["state"] as? String == "playing" }
         let first = try XCTUnwrap(audible["item"] as? String)
         try player.apply("pause", item: first, seconds: nil)
@@ -670,23 +723,24 @@ extension PlaybackTests {
         try stale.write(to: positionURL)
         await XCTAssertColdHeld(store, expected: 1)
         try Data("torn".utf8).write(to: positionURL)
-        let restored = NativePlayback { _, _, _, _ in throw NativeAccountError.unavailable }
+        let restored = NativePlayback { _, _, _, _ in return .failure(.unavailable) }
         try restored.restoreIfNeeded(from: store)
         XCTAssertEqual(restored.snapshot["position"] as? Double, 1)
         try restored.apply("next", item: try XCTUnwrap(restored.snapshot["item"] as? String), seconds: nil)
         XCTAssertEqual(restored.snapshot["key"] as? String, "C")
         XCTAssertTrue(try restored.updateAccess(base: 0, connected: nil, denied: ["d"]))
         try await restored.waitForCheckpointWrites()
-        let clean = NativePlayback { _, _, _, _ in throw NativeAccountError.unavailable }
+        let clean = NativePlayback { _, _, _, _ in return .failure(.unavailable) }
         try clean.restoreIfNeeded(from: store)
         XCTAssertNil(clean.snapshot["item"])
-        XCTAssertThrowsError(try clean.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false))
+        guard case .failure(.forbidden) = clean.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        else { return XCTFail("A denied root must remain blocked") }
         try await player.stopAndDrain()
         try await restored.stopAndDrain()
     }
 
     private func XCTAssertColdHeld(_ store: PlaybackStore, expected: Double) async {
-        let player = NativePlayback { _, _, _, _ in XCTFail("Cold restore opened media"); throw NativeAccountError.unavailable }
+        let player = NativePlayback { _, _, _, _ in XCTFail("Cold restore opened media"); return .failure(.unavailable) }
         do {
             try player.restoreIfNeeded(from: store)
             let sample = player.snapshot
@@ -713,8 +767,8 @@ extension PlaybackTests {
         var book = tracks[0]
         book.sourceRootKey = share
         func start(_ player: NativePlayback) throws {
-            try player.start(tracks: [book], delaySeconds: 0, nearEnd: false, forceRefresh: false,
-                             folder: ["Music",share], folderKey: "book")
+            _ = try player.start(tracks: [book], delaySeconds: 0, nearEnd: false, forceRefresh: false,
+                             folder: ["Music",share], folderKey: "book").get()
         }
         try player.restoreIfNeeded(from: store)
         try start(player)
@@ -768,8 +822,8 @@ extension PlaybackTests {
             return item
         }
         func start(_ queue: [IndexedTrack], _ mode: QueueMode? = nil, selected: Bool = false) throws {
-            try player.start(tracks: queue, delaySeconds: 0, nearEnd: false, forceRefresh: false, folder: folder,
-                             folderKey: "list", selected: selected, initialMode: mode, favorite: "list")
+            _ = try player.start(tracks: queue, delaySeconds: 0, nearEnd: false, forceRefresh: false, folder: folder,
+                             folderKey: "list", selected: selected, initialMode: mode, favorite: "list").get()
         }
         let legacy = FavoriteSpot(folder: folder, folderKey: "list", path: tracks[1].path!, key: "B", seconds: 0.8)
         try player.importSpot(legacy, favorite: "list")
@@ -782,14 +836,14 @@ extension PlaybackTests {
         let playing = try await waitFor(player) { $0["state"] as? String == "playing" }
         try player.apply("pause", item: try XCTUnwrap(playing["item"] as? String), seconds: nil)
         try player.apply("seek", item: try XCTUnwrap(playing["item"] as? String), seconds: 1.3)
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, folder: ["Music","d"], folderKey: "d")
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, folder: ["Music","d"], folderKey: "d").get()
         try player.importSpot(legacy, favorite: "list")
         try start(tracks)
         XCTAssertEqual(player.snapshot["key"] as? String, "B")
         XCTAssertEqual(player.snapshot["position"] as? Double, 1.3)
         // A private folder with no preference inherits Shuffle and ignores the saved 1.3s.
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false,
-                         folder: ["Music","d"], folderKey: "d", initialMode: .shuffle)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false,
+                         folder: ["Music","d"], folderKey: "d", initialMode: .shuffle).get()
         try start([tracks[1]])
         XCTAssertEqual(player.snapshot["mode"] as? String, "shuffle")
         XCTAssertEqual(player.snapshot["position"] as? Double, 0)
@@ -803,7 +857,7 @@ extension PlaybackTests {
         XCTAssertEqual(player.snapshot["position"] as? Double, 0)
         try await player.waitForCheckpointWrites()
         let other = try PlaybackStore(root: root, home: "other", drive: "d")
-        let isolated = NativePlayback { _, _, _, _ in throw NativeAccountError.unavailable }
+        let isolated = NativePlayback { _, _, _, _ in return .failure(.unavailable) }
         try isolated.restoreIfNeeded(from: other)
         XCTAssertNil(isolated.snapshot["item"])
         XCTAssertNil(try other.read(FavoriteSpot.self, other.bookmarkFile("list")))
@@ -818,8 +872,8 @@ extension PlaybackTests {
         let store = try PlaybackStore(root: root, home: "a", drive: "d")
         let (first, tracks) = try liveQueue()
         try first.restoreIfNeeded(from: store)
-        try first.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false,
-                        folder: ["Music", "d"], folderKey: "album", selected: false, initialMode: .shuffle)
+        _ = try first.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false,
+                        folder: ["Music", "d"], folderKey: "album", selected: false, initialMode: .shuffle).get()
         func next(_ player: NativePlayback) throws {
             try player.apply("next", item: XCTUnwrap(player.snapshot["item"] as? String), seconds: nil)
         }
@@ -857,12 +911,12 @@ extension PlaybackTests {
             pool.store(data.subdata(in: offset..<min(offset + MediaRanges.block, data.count)), for: file, at: Int64(offset))
         }
         let media = MediaLocation(url: URL(string: "https://audio.test/checkpoint")!, etag: "v", size: file.size)
-        let player = NativePlayback(pool: pool) { _, _, _, _ in media }
+        let player = NativePlayback(pool: pool) { _, _, _, _ in .success(media) }
         try player.restoreIfNeeded(from: store)
         let folder = ["Music", "fav:reader"]
         let track = IndexedTrack(driveId: "d", itemId: "a", path: folder + ["a"], key: "a")
-        try player.start(tracks: [track], delaySeconds: 0, nearEnd: false, forceRefresh: false, folder: folder,
-                         folderKey: "folder", initialMode: .one, favorite: "reader")
+        _ = try player.start(tracks: [track], delaySeconds: 0, nearEnd: false, forceRefresh: false, folder: folder,
+                         folderKey: "folder", initialMode: .one, favorite: "reader").get()
         try await player.waitForCheckpointWrites()
         let queue = store.directory.appendingPathComponent("queue")
         let structure = try Data(contentsOf: queue)

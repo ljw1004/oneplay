@@ -550,6 +550,24 @@ async function configureStartupScenario(page, options) {
                         return Promise.resolve(response);
                     }
                     if (opts.batchRequiresAuth) return Promise.resolve(new Response(null, {status: 401}));
+                    if (opts.interruptWrite) {
+                        (window._testIndexRequests ??= []).push(init.body);
+                        if (window._testIndexRequests.length === 2) {
+                            return Promise.resolve(new Response(new ReadableStream({
+                                start(controller) {
+                                    window._testInterruptWrite = () => {
+                                        // Both events precede the body rejection in this wake ordering.
+                                        for (const hidden of [true, false]) {
+                                            Object.defineProperty(document, "hidden", {configurable:true, value:hidden});
+                                            Object.defineProperty(document, "visibilityState", {configurable:true, value:hidden ? "hidden" : "visible"});
+                                            document.dispatchEvent(new Event("visibilitychange"));
+                                        }
+                                        controller.error(new TypeError("Connection lost"));
+                                    };
+                                },
+                            })));
+                        }
+                    }
                     if (opts.completeFirstIndex) {
                         const {requests} = JSON.parse(init.body);
                         return Promise.resolve(Response.json({

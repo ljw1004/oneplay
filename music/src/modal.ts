@@ -10,6 +10,10 @@
  *   select.ts/select-dialogs.ts/settings.ts).
  */
 
+import type { Result } from './provider.js';
+
+let closeOpenModal: (() => void) | undefined;
+
 /** Focuses a connected text input synchronously so iOS opens the keyboard. */
 export function focusTextInput(input: HTMLInputElement, selectAll = false): void {
     if (!input.isConnected) return;
@@ -41,12 +45,14 @@ export function configureNameTextInput(input: HTMLInputElement): void {
  */
 export function showModal(
     title: string,
-    buildBody: (modal: HTMLElement, close: () => void) => void,
+    buildBody: (modal: HTMLElement, close: () => void, signal: AbortSignal) => void,
     onClose?: () => void,
     { topBiased = false, dismissOnBackdrop = true } = {},
 ): void {
-    const existing = document.querySelector('.modal-backdrop');
-    if (existing) existing.remove();
+    closeOpenModal?.();
+    // Custom dialogs may share the backdrop style.
+    document.querySelector('.modal-backdrop')?.remove();
+    const lifetime = new AbortController();
 
     const backdrop = document.createElement('div');
     backdrop.className = 'modal-backdrop' + (topBiased ? ' text-entry-modal' : '');
@@ -59,13 +65,17 @@ export function showModal(
     modal.appendChild(h3);
 
     const close = (): void => {
+        if (lifetime.signal.aborted) return;
+        closeOpenModal = undefined;
+        lifetime.abort();
         backdrop.remove();
         onClose?.();
     };
 
     backdrop.appendChild(modal);
     document.body.appendChild(backdrop);
-    buildBody(modal, close);
+    closeOpenModal = close;
+    buildBody(modal, close, lifetime.signal);
 
     backdrop.addEventListener('click', (e) => {
         if (dismissOnBackdrop && e.target === backdrop) close();
@@ -74,15 +84,14 @@ export function showModal(
 
 /**
  * Builds a Cancel + confirm/danger action row for modals.
- * Supports async confirm with abort-on-cancel.
+ * Only explicit listener copy from a live action belongs in this dialog.
  */
 export function addModalActions(
     modal: HTMLElement,
     close: () => void,
     confirmLabel: string,
-    onConfirm: (signal?: AbortSignal) => Promise<void> | void,
+    onConfirm: () => Promise<void | Result<void, string>>,
     danger = false,
-    onError?: (error: unknown) => void,
 ): HTMLButtonElement {
     const errorLine = document.createElement('div');
     errorLine.className = 'modal-error';
@@ -96,12 +105,7 @@ export function addModalActions(
     cancelBtn.textContent = 'Cancel';
 
     let inFlight = false;
-    let confirmAbort: AbortController | undefined;
-
-    cancelBtn.addEventListener('click', () => {
-        if (inFlight) confirmAbort?.abort();
-        close();
-    });
+    cancelBtn.addEventListener('click', close);
 
     const confirmBtn = document.createElement('button');
     confirmBtn.type = 'button';
@@ -122,32 +126,25 @@ export function addModalActions(
     };
 
     confirmBtn.append(confirmLabelNode, confirmSpinner);
-    confirmBtn.addEventListener('click', () => {
+    confirmBtn.addEventListener('click', async () => {
         if (inFlight) return;
-        const run = async (): Promise<void> => {
-            inFlight = true;
-            confirmAbort = typeof AbortController === 'function' ? new AbortController() : undefined;
-            confirmBtn.disabled = true;
-            setConfirmLoading(true);
-            errorLine.textContent = '';
-            try {
-                await Promise.resolve(onConfirm(confirmAbort?.signal));
-                // Some actions close before starting a navigation animation.
-                if (modal.isConnected) close();
-            } catch (e) {
-                const aborted = confirmAbort?.signal.aborted === true;
-                if (aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
-                const message = e instanceof Error ? e.message : '';
-                errorLine.textContent = message || 'Action failed';
-                onError?.(e);
-                confirmBtn.disabled = false;
-                setConfirmLoading(false);
-            } finally {
-                inFlight = false;
-                confirmAbort = undefined;
-            }
-        };
-        run().catch(() => {});
+        inFlight = true;
+        confirmBtn.disabled = true;
+        setConfirmLoading(true);
+        errorLine.textContent = '';
+        try {
+            const outcome = await onConfirm();
+            // Some actions close before starting a navigation animation.
+            if (!modal.isConnected) return;
+            if (outcome && !outcome.ok) errorLine.textContent = outcome.error;
+            else close();
+        } catch {
+            if (modal.isConnected) errorLine.textContent = 'Action failed';
+        } finally {
+            inFlight = false;
+            confirmBtn.disabled = false;
+            setConfirmLoading(false);
+        }
     });
 
     actions.append(cancelBtn, confirmBtn);

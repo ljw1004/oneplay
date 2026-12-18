@@ -68,11 +68,10 @@ final class GraphTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
 
     /// Foundation owns the download file until this call returns. Unlink it after opening:
     /// the open descriptor gives bounded reads and the OS reclaims it even after a process kill.
-    func download(_ request: URLRequest) async throws -> (HTTPURLResponse, FileHandle) {
+    func download(_ request: URLRequest) async throws -> (URLResponse, FileHandle) {
         let (file, response) = try await session.download(for: request, delegate: self)
         defer { try? FileManager.default.removeItem(at: file) }
-        guard let http = response as? HTTPURLResponse else { throw NativeAccountError.unavailable }
-        return (http, try FileHandle(forReadingFrom: file))
+        return (response, try FileHandle(forReadingFrom: file))
     }
 
     /// Graph v1 batch redirects are capabilities. Only a top-level subresponse header

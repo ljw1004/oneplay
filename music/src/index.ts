@@ -1,4 +1,4 @@
-import { createAuth, isAbortError, type EvidenceState } from './auth.js';
+import { createAuth, type EvidenceState } from './auth.js';
 import { showModal } from './modal.js';
 import { createOfflinePins } from './native-pins.js';
 import { attachNativePlayback } from './native-playback.js';
@@ -35,7 +35,6 @@ import { createIndexSync } from './index-sync.js';
 import { createOneDriveProvider } from './onedrive-provider.js';
 import { createIndexStartup } from './index-startup.js';
 import { createDemoMedia, DEMO_SOURCE, fetchDemoCatalog, parseDemoCatalog, type DemoCatalog } from './demo-provider.js';
-import { MediaTransientError, MediaUnavailableError, ProviderHttpError } from './provider.js';
 
 const displayNativeLog = initWebLogger();
 const DEMO_SELECTION = 'oneplay_demo_active';
@@ -431,8 +430,7 @@ function showPlaybackTest(path?: readonly string[]): void {
             button.addEventListener('click', async () => {
                 close();
                 try { await action(); }
-                catch (error) {
-                    if (error instanceof Error && error.message === 'cancelled') return;
+                catch {
                     showToastMessage('Could not start the playback test.');
                     logError('Native playback test command failed');
                 }
@@ -459,28 +457,34 @@ function showPlaybackTest(path?: readonly string[]): void {
 async function signInAndRefreshLibrary(fromSettings = false): Promise<void> {
     const button = statusEl().querySelector<HTMLButtonElement>('button.signin-btn');
     if (button) button.disabled = true;
+    const reportFailure = (wrongAccount: boolean) => {
+        const offline = isOffline();
+        if (offline) startup.showFailure(true);
+        else startup.showSignIn();
+        showToastMessage(offline ? 'Connect to the internet, then try reconnecting to OneDrive.'
+            : wrongAccount ? 'Reconnect with the OneDrive account used for this library.'
+            : fromSettings ? 'Couldn’t reconnect to OneDrive. Try again in Settings.'
+            : 'OneDrive sign-in failed. Please try again.');
+    };
     try {
         if (!native) {
             if (fromSettings) sessionStorage.setItem(CONNECT_ORIGIN, 'settings');
             await browserAuth!.signIn();
             return;
         }
-        await native.loadAccountState('signIn');
+        const result = await native.loadAccountState('signIn');
+        if (!result.ok) {
+            if (result.error === 'cancelled' || result.error === 'detached') return;
+            if (result.error === 'libraryOpeningFailed') return startup.showFailure(isOffline());
+            logError(`OneDrive sign-in: ${result.error}`);
+            return reportFailure(result.error === 'wrongAccount');
+        }
         await sync.requestPullFromOneDrive('settings-refresh');
         startup.showFailureIfUnresolved(localBootstrapComplete && auth.getEvidence() === 'evidence:not-online');
     } catch (error) {
         if (!native) sessionStorage.removeItem(CONNECT_ORIGIN);
-        const outcome = error instanceof Error ? error.message : String(error);
-        const offline = isOffline();
-        if (offline) startup.showFailure(true);
-        else startup.showSignIn();
-        if (outcome !== 'cancelled') {
-            logCatch('OneDrive sign-in')(error);
-            showToastMessage(offline ? 'Connect to the internet, then try reconnecting to OneDrive.'
-                : outcome === 'wrongAccount' ? 'Reconnect with the OneDrive account used for this library.'
-                : fromSettings ? 'Couldn’t reconnect to OneDrive. Try again in Settings.'
-                : 'OneDrive sign-in failed. Please try again.');
-        }
+        logCatch('OneDrive sign-in')(error);
+        reportFailure(false);
     } finally {
         if (button) button.disabled = false;
     }
@@ -590,8 +594,12 @@ async function openDemoFromChooser(): Promise<void> {
     let failed = false;
     try {
         if (native && !isDemo()) {
-            await native.openDemo(attempt.id, statusEl().contains(document.activeElement));
-            return; // Swift has admitted the Demo store and will replace the chooser.
+            const result = await native.openDemo(attempt.id, statusEl().contains(document.activeElement));
+            if (result.ok || signal.aborted || result.error === 'detached' || result.error === 'cancelled') return;
+            failed = true;
+            startup.showLibraryChoices(result.error === 'unavailableOffline'
+                ? 'The demo library needs an internet connection to open.' : DEMO_LOAD_FAILURE);
+            return;
         }
         let cached: DemoCatalog | undefined;
         try {
@@ -630,7 +638,7 @@ async function openDemoFromChooser(): Promise<void> {
             return;
         }
         failed = true;
-        startup.showLibraryChoices((confirmedCacheMiss && isOffline()) || (error instanceof Error && error.message === 'unavailableOffline')
+        startup.showLibraryChoices(confirmedCacheMiss && isOffline()
             ? 'The demo library needs an internet connection to open.' : DEMO_LOAD_FAILURE);
     } finally {
         if (demoOpening === attempt) {
@@ -712,7 +720,19 @@ async function connectPersonal(): Promise<void> {
         // Microsoft can dismiss its sheet before MSAL returns the grant. Present the
         // indexing screen before calling the bridge, and let the pending sign-in finish.
         startup.showIndexProgress();
-        await native.loadAccountState('signIn');
+        const result = await native.loadAccountState('signIn');
+        if (!result.ok) {
+            if (result.error === 'detached') return;
+            if (result.error === 'libraryOpeningFailed') {
+                workspace = 'personal';
+                startup.showOpening();
+                startup.showFailure(isOffline());
+                return;
+            }
+            startup.showLibraryChoices(result.error === 'cancelled' ? '' : isOffline()
+                ? 'Connect to the internet to sign in to OneDrive.' : 'Couldn’t connect to OneDrive.', false, true);
+            return;
+        }
         workspace = 'personal';
         startup.startOpeningWait();
         await ensureFavorites();
@@ -721,16 +741,13 @@ async function connectPersonal(): Promise<void> {
         await sync.requestPullFromOneDrive('settings-refresh');
     } catch (error) {
         sessionStorage.removeItem(CONNECT_ORIGIN);
-        const reason = error instanceof Error ? error.message : String(error);
-        if (workspace === 'personal' || reason === 'libraryOpeningFailed') {
-            workspace = 'personal';
+        if (workspace === 'personal') {
             logCatch('open OneDrive library')(error);
             startup.showOpening();
             startup.showFailure(isOffline());
             return;
         }
-        if (reason === 'detached') return;
-        startup.showLibraryChoices(reason === 'cancelled' ? '' : isOffline()
+        startup.showLibraryChoices(isOffline()
             ? 'Connect to the internet to sign in to OneDrive.' : 'Couldn’t connect to OneDrive.', false, true);
     } finally {
         if (native || !sessionStorage.getItem(CONNECT_ORIGIN)) {
@@ -794,33 +811,16 @@ function openSettingsPage(): void {
         onAddShare: async (url, signal) => {
             log('settings:add-share clicked');
             if (typeof hooks._testSettingsAddShare === 'function') {
-                try {
-                    await Promise.resolve(hooks._testSettingsAddShare(url, signal));
-                    log('settings:add-share completed via test hook');
-                    return;
-                } catch (e) {
-                    if (signal?.aborted || isAbortError(e)) {
-                        log('settings:add-share aborted via test hook');
-                    } else {
-                        logError('settings:add-share failed via test hook');
-                    }
-                    throw e;
-                }
+                await hooks._testSettingsAddShare(url, signal);
+                return {ok: true, value: undefined};
             }
-            if (!shares) return;
-            try {
-                const record = await shares.addFromUrl(url, signal);
-                sync.onShareAdded(record);
-                sync.requestPullFromOneDrive('share-added').catch(logCatch('settings add share pull'));
-                log('settings:add-share success');
-            } catch (e) {
-                if (signal?.aborted || isAbortError(e)) {
-                    log('settings:add-share aborted');
-                } else {
-                    logError('settings:add-share failed');
-                }
-                throw e;
-            }
+            if (!shares) return {ok: false, error: 'Could not add share.'};
+            const added = await shares.addFromUrl(url, signal);
+            if (!added.ok) return added;
+            sync.onShareAdded(added.value);
+            sync.requestPullFromOneDrive('share-added').catch(logCatch('settings add share pull'));
+            log('settings:add-share success');
+            return {ok: true, value: undefined};
         },
         onRenameShare: async (id, nextName) => {
             if (typeof hooks._testSettingsRenameShare === 'function') {
@@ -1313,26 +1313,21 @@ function wireFavoritesUi(): void {
                 },
             } : {}),
             download: isDemo() ? async (drive, item, signal) => {
-                try {
-                    const blob = await demoMedia.download(drive, item, signal);
-                    if (!signal.aborted && demoRetryTimer === undefined && navigator.onLine) {
-                        demoRetryDelay = 4_000;
-                        setDemoEvidence('evidence:signed-in');
-                    }
-                    return blob;
-                } catch (error) {
-                    if (signal.aborted || error instanceof MediaUnavailableError) throw error;
-                    if (error instanceof ProviderHttpError && (error.status === 404 || error.status === 410)) {
-                        throw new MediaUnavailableError('Demo recording is unavailable');
-                    }
-                    throw new MediaTransientError('Demo media request failed', {cause: error});
+                const result = await demoMedia.download(drive, item, signal);
+                if (!result.ok) {
+                    if (signal.aborted || result.error === 'unavailable') return result;
+                    // Every other public transfer failure uses Demo's retry timer.
+                    return {ok: false, error: 503};
                 }
+                if (!signal.aborted && demoRetryTimer === undefined && navigator.onLine) {
+                    demoRetryDelay = 4_000;
+                    setDemoEvidence('evidence:signed-in');
+                }
+                return result;
             } : oneDrive.media.download,
             getEvidence: getLibraryEvidence,
             provideEvidenceFromHttpStatus: (status, reason) => isDemo()
                 ? recoverDemoDownloadsLater() : browserAuth.provideEvidenceFromHttpStatus(status, reason),
-            provideEvidenceFromError: (error, reason) => isDemo()
-                ? recoverDemoDownloadsLater() : browserAuth.provideEvidenceFromError(error, reason),
         });
         playback!.setDownloads(downloads);
         (window as unknown as Record<string, unknown>)._testDownloads = downloads;

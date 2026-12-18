@@ -39,8 +39,10 @@
 
 ## Async, cancellation, and concurrency
 
+- **Keep diagnostics opaque.** A message can be absent, translated or even the exact text of a different failure. Make decisions from results and signals. Both received and manufactured HTTP responses obey the same status policy. [M26 contracts and reviews](music/ai/PLAN-M26-results.md)
+
 - **Cancelable async work needs real cancellation plumbing.** Pass the `AbortSignal` through I/O and check it before publishing the result. A body can finish decoding after the native bridge has completed the request and detached its cancellation listener.
-- **User cancel and timeout are different contracts.** User cancel is control flow (`AbortError`); timeout is an operational failure path.
+- **User cancel and timeout are different contracts.** Check the caller signal before the deadline. A browser can abort a live stream without a user cancellation. A shared renewal belongs to the account, even when its first waiter leaves.
 - **Cancel a waiter separately from a shared operation.** A cancelled reader should release its worker even when another caller still needs the same token refresh. Account cleanup must wait for the underlying SDK callback if it can still write credentials.
 - **Use a terminal latch only for irreversible startup outcomes.** A timer says work took longer than expected. Keep valid late results admissible and offer recovery while work is pending. Fence a partial initialization that cannot safely be reused, and distinguish a rejected cache read from cache absence.
 - **Use single-flight coordinators for shared refresh/init paths.** UI disable states alone do not prevent race conditions.
@@ -52,6 +54,8 @@
 - **If fire-and-forget is truly required, encode it in the callee contract.** The callee owns all errors and returns `void`.
 
 ## Network and reliability
+
+- **Remember suspension across the individual request.** A failure can arrive just before or just after the document becomes visible again. Current visibility alone misses one ordering. OnePlay saw HTTP 200 headers, screen lock, suspension and a timeout on wake three times. Preserve successful work and replay only interrupted, safe-to-repeat requests. [M25 evidence and tests](music/ai/PLAN-M25-lockscreen.md)
 
 - **Name who makes each decision in a diagnosis.** For HTTP revalidation, the browser stores the ETag and sends `If-None-Match`, the server decides whether to return 304, the browser supplies the saved body, and the app compares the size. Say which steps the device log shows and which were reproduced separately.
 - **Request only OAuth scopes the product actually uses.** Extra scopes add consent friction and policy risk.
@@ -97,7 +101,7 @@
 ## Evidence-driven offline design
 
 - **Model connectivity as evidence, not a boolean.** Distinguish unknown/no-evidence, signed-in evidence, signed-out evidence, and definite offline.
-- **Any server 4xx is still connectivity evidence.** The server responded even if auth failed; 5xx/timeouts/network exceptions are different.
+- **Classify HTTP evidence at the right boundary.** Most 4xx replies establish reachability. A 408 counts as a timeout. A 429 asks for backoff. Neither proves a need to sign in. A token-service response cannot establish that a OneDrive file is missing.
 - **Gate background work and UI affordances on evidence state.** This keeps behavior explicit under flaky networks and auth loss.
 - **Use `online`/`offline` plus `visibilitychange` reconciliation.** Lifecycle events are imperfect and need a backstop.
 - **Keep a rejected browser session distinct from transport evidence.** With an empty library, restore the known sign-in action as soon as connectivity allows, even while independent responses are pending. Test both orders of reconnect and credential invalidation. Preserve access to a valid cached tree.

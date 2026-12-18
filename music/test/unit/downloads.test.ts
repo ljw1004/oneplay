@@ -26,7 +26,6 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createDownloads, classifyOfflineBadgeState, type Downloads, type DownloadsDeps } from '../../src/downloads.js';
 import { classifyEvidence, type EvidenceState } from '../../src/auth.js';
-import { ProviderHttpError } from '../../src/provider.js';
 
 // ---------------------------------------------------------------------------
 // DI stubs: in-memory audio store + mock fetch + evidence state
@@ -38,7 +37,6 @@ function makeStubDeps(): {
     fetchLog: string[];
     setOnline: (value: boolean) => void;
     provideEvidenceFromStatusCallCount: () => number;
-    provideEvidenceFromErrorCallCount: () => number;
     /** Sets evidence state in the stub and notifies the engine. Must be called
      *  after createDownloads() so `dl` is set. */
     setEvidence: (state: EvidenceState) => void;
@@ -51,13 +49,12 @@ function makeStubDeps(): {
     let online = true;
     let evidence: EvidenceState = 'no-evidence';
     let provideEvidenceFromStatusCalls = 0;
-    let provideEvidenceFromErrorCalls = 0;
     let dlRef: Downloads | undefined;
 
     const deps: DownloadsDeps = {
         async download(driveId, itemId) {
             fetchLog.push(driveId + ':' + itemId);
-            return new Blob(['mock-audio-data'], { type: 'audio/mpeg' });
+            return {ok: true, value: new Blob(['mock-audio-data'], { type: 'audio/mpeg' })};
         },
         async audioPut(key, blob) { audioStore.set(key, blob); },
         async audioGet(key) { return audioStore.get(key); },
@@ -70,14 +67,6 @@ function makeStubDeps(): {
         provideEvidenceFromHttpStatus(status) {
             provideEvidenceFromStatusCalls++;
             evidence = classifyEvidence(status, evidence !== 'evidence:signed-out', online);
-            return evidence;
-        },
-        provideEvidenceFromError(error) {
-            provideEvidenceFromErrorCalls++;
-            const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
-            if (msg.includes('timeout') || msg.includes('network') || msg.includes('fetch') || msg.includes('abort')) {
-                evidence = online ? 'no-evidence' : 'evidence:not-online';
-            }
             return evidence;
         },
     };
@@ -104,7 +93,6 @@ function makeStubDeps(): {
         setEvidence,
         getEvidence,
         provideEvidenceFromStatusCallCount: () => provideEvidenceFromStatusCalls,
-        provideEvidenceFromErrorCallCount: () => provideEvidenceFromErrorCalls,
     };
 
     // Hook: createDownloads wrapper that sets dlRef automatically
@@ -310,7 +298,7 @@ describe('garbage collection', () => {
 describe('error classification', () => {
     it('404 response → item removed from queue (not re-queued)', async () => {
         const stubs = makeStubDeps();
-        stubs.deps.download = async () => { throw new ProviderHttpError(404); };
+        stubs.deps.download = async () => { return {ok: false, error: 404}; };
         const dl = createTestDownloads(stubs);
         dl.setPinnedKeys(keySet('f1', 'f2'), keySet('f1', 'f2'));
         stubs.setEvidence('evidence:signed-in');
@@ -320,44 +308,88 @@ describe('error classification', () => {
         assert.equal(stubs.audioStore.size, 0);
     });
 
-    it('429 response → item pushed to back of queue, retried', async () => {
+    it('backs off a single throttled item, using the server delay or two seconds', async t => {
+        t.mock.timers.enable({apis: ['setTimeout']});
         const stubs = makeStubDeps();
-        let call = 0;
-        stubs.deps.download = async () => {
-            call++;
-            if (call <= 2) throw new ProviderHttpError(429);
-            return new Blob(['mock-audio-data'], { type: 'audio/mpeg' });
+        const transfer = stubs.deps.download;
+        let calls = 0;
+        stubs.deps.download = async (...args) => {
+            if (++calls === 1) return {ok: false, error: {status: 429, retryAfterMs: 4000}};
+            if (calls === 2) return {ok: false, error: 429};
+            return transfer(...args);
         };
         const dl = createTestDownloads(stubs);
-        dl.setPinnedKeys(keySet('f1'), keySet('f1'));
         stubs.setEvidence('evidence:signed-in');
-        // Wait for the track to eventually download (after retries)
-        await waitForState(dl, () => stubs.audioStore.size === 1);
-        assert.ok(call > 1, `expected retry, got ${call} calls`);
+        await dl.setPinnedKeys(keySet('f1'), keySet('f1'));
+        for (const [ms, expected] of [[4000, 1], [2000, 2]]) {
+            t.mock.timers.tick(ms - 1);
+            dl.handleEvidenceTransition();
+            assert.equal(calls, expected);
+            t.mock.timers.tick(1);
+            await new Promise<void>(resolve => setImmediate(resolve));
+        }
+        assert.equal(calls, 3);
+        assert.equal(stubs.audioStore.size, 1);
     });
 
-    it('408/504 → transitions to no-evidence', async () => {
+    it('cancels backoff on queue replacement without reviving the old item', async t => {
+        t.mock.timers.enable({apis: ['setTimeout']});
         const stubs = makeStubDeps();
-        stubs.deps.download = async () => { throw new ProviderHttpError(504); };
+        const transfer = stubs.deps.download;
+        let calls = 0;
+        stubs.deps.download = async (...args) => {
+            if (++calls === 1) return {ok: false, error: 429};
+            return transfer(...args);
+        };
         const dl = createTestDownloads(stubs);
-        dl.setPinnedKeys(keySet('f1'), keySet('f1'));
         stubs.setEvidence('evidence:signed-in');
-        // 504 transitions evidence via the delegated auth evidence helper.
-        await waitForState(dl, () => stubs.getEvidence() === 'no-evidence');
-        assert.equal(stubs.getEvidence(), 'no-evidence');
-        assert.equal(stubs.provideEvidenceFromStatusCallCount(), 1);
-        assert.ok(dl.getSnapshot().lastError, 'lastError should be set');
+        await dl.setPinnedKeys(keySet('f1'), keySet('f1'));
+        await dl.setPinnedKeys(keySet('f2'), keySet('f2'));
+        await waitForState(dl, () => stubs.audioStore.size === 1);
+        t.mock.timers.tick(5000);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(calls, 2);
+        assert.deepEqual(stubs.fetchLog, [DRIVE + ':f2']);
     });
 
-    it('network exception delegates evidence mapping to auth helper', async () => {
+    for (const status of [408, 504, 401]) {
+        it(`resumes a single recording after HTTP ${status} on fresh evidence`, async () => {
+            const stubs = makeStubDeps();
+            const transfer = stubs.deps.download;
+            let calls = 0;
+            stubs.deps.download = async (...args) => {
+                if (++calls === 1) {
+                    if (status === 401) stubs.setEvidence('evidence:signed-out');
+                    return {ok: false, error: status};
+                }
+                return transfer(...args);
+            };
+            const dl = createTestDownloads(stubs);
+            stubs.setEvidence('evidence:signed-in');
+            await dl.setPinnedKeys(keySet('f1'), keySet('f1'));
+            await waitForState(dl, () => !!dl.getSnapshot().lastError);
+            assert.equal(stubs.getEvidence(), status === 401 ? 'evidence:signed-out' : 'no-evidence');
+            assert.equal(calls, 1);
+            assert.equal(dl.getSnapshot().queuedCount, status === 401 ? 0 : 1);
+            stubs.setEvidence('evidence:signed-in');
+            await waitForState(dl, () => stubs.audioStore.size === 1);
+            assert.equal(calls, 2);
+            assert.equal(dl.getSnapshot().lastError, undefined);
+        });
+    }
+
+    it('a CDN transport failure pauses the worker before it can immediately retry', async () => {
         const stubs = makeStubDeps();
         stubs.setOnline(false);
-        stubs.deps.download = async () => { throw new TypeError('Failed to fetch'); };
+        let calls = 0;
+        stubs.deps.download = async () => { calls++; return {ok: false, error: 503}; };
         const dl = createTestDownloads(stubs);
         dl.setPinnedKeys(keySet('f1'), keySet('f1'));
         stubs.setEvidence('evidence:signed-in');
         await waitForState(dl, () => stubs.getEvidence() === 'evidence:not-online');
-        assert.equal(stubs.provideEvidenceFromErrorCallCount(), 1);
+        assert.equal(calls, 1);
+        assert.equal(dl.getSnapshot().queuedCount, 1);
+        assert.equal(stubs.provideEvidenceFromStatusCallCount(), 1);
     });
 
     it('aborted worker fetch during recalculate does not latch error or change evidence', async () => {
@@ -366,7 +398,7 @@ describe('error classification', () => {
         const fetchStarted = new Promise<void>((resolve) => { fetchStartedResolve = resolve; });
         stubs.deps.download = (_driveId, _itemId, signal) => {
             fetchStartedResolve();
-            return new Promise<Blob>((_resolve, reject) => {
+            return new Promise<never>((_resolve, reject) => {
                 signal.addEventListener('abort', () => {
                     reject(new DOMException('Aborted', 'AbortError'));
                 }, { once: true });
@@ -481,7 +513,7 @@ describe('evidence:not-online', () => {
     it('error classifier uses not-online when navigator.onLine is false', async () => {
         const stubs = makeStubDeps();
         // Make the provider report 504 (timeout)
-        stubs.deps.download = async () => { throw new ProviderHttpError(504); };
+        stubs.deps.download = async () => { return {ok: false, error: 504}; };
         stubs.setOnline(false); // simulate offline
         const dl = createTestDownloads(stubs);
         dl.setPinnedKeys(keySet('f1'), keySet('f1'));

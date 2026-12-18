@@ -134,6 +134,119 @@ async function holdTokenBody(page) {
 }
 
 module.exports = {
+    async "startup: first index resumes a broken response after screen lock"(page) {
+        await configureStartupScenario(page, {signedIn:true, mockGraph:true, completeFirstIndex:true, interruptWrite:true});
+        await page.goto(URL);
+        await page.waitForFunction(() => window._testInterruptWrite);
+        await page.evaluate(() => window._testInterruptWrite());
+        await page.locator("#children .tree-row").filter({hasText:"Fixture.mp3"}).waitFor();
+        const requests = await page.evaluate(() => window._testIndexRequests);
+        assert(requests.length === 3 && requests[1] === requests[2], "Only the interrupted write should repeat");
+        assert(await page.evaluate(() => window._testAccountProbes === 1), "Wake must preserve the ongoing pull");
+    },
+
+    async "startup: cached index stays pending until the share commits after wake"(page) {
+        await page.setViewportSize({width:390, height:844});
+        await seedCachedShare(page);
+        await page.evaluate(async () => {
+            const {dbPut} = await import("./dist/db.js");
+            await dbPut("index:primary", {kind:"MusicData", schemaVersion:1, size:1, count:1,
+                folder:{id:"p", children:{"Track.mp3":{id:"t"}}}});
+            localStorage.oneplay_music_index_last_updated = "1000";
+        });
+        await page.clock.install();
+        await page.addInitScript(() => {
+            localStorage.access_token = "fixture-token";
+            navigator.serviceWorker.register = async () => ({});
+            let hidden = false;
+            Object.defineProperties(document, {
+                hidden: {get: () => hidden},
+                visibilityState: {get: () => hidden ? "hidden" : "visible"},
+            });
+            window.changeVisibility = value => {
+                hidden = value;
+                document.dispatchEvent(new Event("visibilitychange"));
+            };
+            let timeouts = 0;
+            window.batches = 0;
+            const deadline = AbortSignal.timeout.bind(AbortSignal);
+            AbortSignal.timeout = ms => {
+                if (ms !== 45_000 || timeouts >= 2) return deadline(ms);
+                timeouts++;
+                return AbortSignal.abort(new DOMException("Expired", "TimeoutError"));
+            };
+            const fetch = window.fetch.bind(window);
+            window.fetch = async (input, options) => {
+                const url = String(input);
+                if (!url.startsWith("https://graph.microsoft.com/")) return fetch(input, options);
+                if (url.includes("/me/drive?")) return Response.json({id:"primary",owner:{displayName:"OneDrive"}});
+                if (url.includes("/special/music?")) return Response.json({id:"p",name:"Music",size:1,folder:{}});
+                if (url.includes("/items/folder?")) return Response.json({id:"folder",name:"Shared Music",size:2,folder:{}});
+                if (url.includes("favorites.json") && timeouts === 2 && window.holdFavorites) {
+                    await new Promise(resolve => { window.releaseFavorites = resolve; });
+                }
+                if (url.includes("shares.json") && window.failMembership) return Response.json({invalid:true});
+                if (!url.endsWith("/$batch")) return new Response(null,{status:404});
+                const {requests} = JSON.parse(options.body);
+                if (++window.batches === 1) await new Promise(resolve => { window.releaseListing = resolve; });
+                if (window.batches === 2) {
+                    window.changeVisibility(true);
+                    throw new TypeError("Network interrupted");
+                }
+                if (window.batches === 3) await new Promise(resolve => { window.releaseWrite = resolve; });
+                return Response.json({responses: requests.map(({id}) => id.startsWith("cache-") ? {id,status:404}
+                    : {id,status:200,body:{value:[{id:"song",name:"New.mp3",size:2,file:{}}]}})});
+            };
+        });
+        await page.goto(URL);
+        const waitForPull = count => page.waitForFunction(count => window.__ONEPLAY_MUSIC_LOGS
+            .filter(x => x.message.startsWith("pull: complete")).length >= count, count);
+        await waitForPull(1);
+        await page.clock.fastForward(11_000);
+        await waitForPull(2);
+        await page.clock.fastForward(301_000);
+        await waitForPull(3);
+        await assertRestoredShare(page);
+        await openSettingsPage(page);
+        const line = page.locator(".settings-index-line");
+        const refresh = page.getByRole("button", {name:"Refresh now"});
+        const paused = await line.innerText();
+        assert(paused.includes("Shared Music update pending") && !paused.includes("✓") && await refresh.isEnabled(),
+            "A periodic primary success cannot mask a paused share");
+        await page.evaluate(() => { window.holdFavorites = true; });
+        await refresh.click();
+        await page.waitForFunction(() => window.releaseListing);
+        assert((await line.innerText()).includes("Updating Shared Music") && await refresh.isDisabled(),
+            "Opening Settings before the first share progress must show active work");
+        await page.evaluate(() => window.releaseListing());
+        await page.waitForFunction(() => window.__ONEPLAY_MUSIC_LOGS.some(x => x.message.includes("interrupted batch")));
+        assert(await page.evaluate(() => window.batches === 2), "No retry while hidden");
+        await page.evaluate(() => window.changeVisibility(false));
+        await page.clock.fastForward(11_000); // A synthetic 503 observes the same delay as a Graph 503.
+        await page.waitForFunction(() => window.releaseWrite);
+        await closeSettingsPage(page);
+        await openSettingsPage(page);
+        assert((await line.innerText()).includes("Shared Music: 100%") && await refresh.isDisabled(),
+            "Even 100% progress is provisional until commit");
+        assert(await page.evaluate(() => localStorage.oneplay_music_index_last_updated === "1000"), "Primary check cannot claim success");
+        await page.evaluate(() => window.releaseWrite());
+        await page.waitForFunction(() => document.querySelector(".settings-index-line").textContent.includes("✓"));
+        assert(await page.evaluate(async () => {
+            const {dbGet} = await import("./dist/db.js");
+            return window.batches === 3 && (await dbGet("index-share:abc")).count === 1;
+        }), "One listing and two writes should publish the new share");
+        assert(await refresh.isEnabled(), "A delayed favorites read must not keep the index busy");
+        await page.evaluate(() => { window.failMembership = true; window.holdFavorites = false; });
+        await refresh.click();
+        await closeSettingsPage(page);
+        await openSettingsPage(page);
+        assert(await refresh.isDisabled() && (await line.innerText()).includes("Checking for updates"),
+            "A queued refresh must stay visible across Settings reopen");
+        await page.evaluate(() => window.releaseFavorites());
+        await waitForPull(5);
+        assert(!(await line.innerText()).includes("✓"), "A failed membership read cannot certify the library");
+    },
+
     async "startup: cached index timeout retries once and parks until recovery"(page) {
         await page.route(URL + "seed-timeout", r => r.fulfill({contentType:"text/html", body:"<title>Seed</title>"}));
         await page.goto(URL + "seed-timeout");
@@ -205,6 +318,8 @@ module.exports = {
         const refresh = page.getByRole("button", {name:"Refresh now", exact:true});
         const lastUpdated = page.getByText("Last updated 1 hour ago", {exact:false});
         assert(await lastUpdated.isVisible(), "A timeout must preserve the last successful update time");
+        assert((await page.locator(".settings-index-line").innerText()).includes("OneDrive update pending")
+            && !(await lastUpdated.innerText()).includes("✓"), "Pending rebuilds cannot show success");
         assert(await refresh.isEnabled(), "A parked index must leave Refresh now available");
         assert(await page.locator(".settings-index-line-row-error").count() === 0, "Expected timeout must stay quiet");
         await page.clock.fastForward(301_000);
@@ -816,7 +931,7 @@ module.exports = {
                 document.querySelector(".signin-btn").disabled = true;
                 const signingIn = auth.loadAccountState("signIn");
                 if (disconnect === "before-reply") auth.applyEvidence("evidence:not-online");
-                signInReply.resolve(state);
+                signInReply.resolve({ok:true, value:state});
                 await signingIn;
                 const afterSignIn = sync.requestPullFromOneDrive("settings-refresh");
                 if (disconnect === "after-reply") auth.applyEvidence("evidence:not-online");

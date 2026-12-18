@@ -26,7 +26,7 @@ import { type MusicFolder, isMusicFolder, walkFolder, sortedFolderChildren } fro
 import { type PlaybackMode, isValidMode } from './playback.js';
 import { log, logError, logCatch } from './logger.js';
 import { folderPinOwnerId, folderPinPathKey, resolveWalkableRootForItemRef } from './roots.js';
-import { parsePrimaryDocument, ProviderHttpError, type PrimaryStore } from './provider.js';
+import type { PrimaryStore } from './provider.js';
 
 // ---------------------------------------------------------------------------
 // Dependency injection (for testability — see LEARNINGS.md "DI over extraction")
@@ -198,8 +198,8 @@ export interface Favorites {
     /** Explicit physical subfolders requested offline, independently of favorite pins. */
     getFolderPins(): readonly FolderPin[];
 
-    /** Pin a whole branch or clear its explicit pins, including descendants. */
-    setFolderPinned(folder: FolderPin, pinned: boolean, roots?: RootsMap): Promise<void>;
+    /** Pin a whole branch or clear its explicit pins. False means the selected folder changed. */
+    setFolderPinned(folder: FolderPin, pinned: boolean, roots?: RootsMap): Promise<boolean>;
 
     /** Add a favorite. Returns false if it would create a cycle or shortcut
      *  target is not a folder. Persists to IndexedDB + OneDrive. */
@@ -616,11 +616,11 @@ export function createFavorites(deps: FavoritesDeps, onChange: (origin?: 'sync' 
                 uploadDirty = false;   // clear before upload so mutations during upload re-set it
                 if (suppressSaveForTests) continue;
                 try {
-                    await documents.write(DOCUMENT, JSON.stringify(data));
-                    log('favorites: saved to OneDrive');
+                    const saved = await documents.write(DOCUMENT, JSON.stringify(data));
+                    if (saved.ok) log('favorites: saved to OneDrive');
+                    else logError(`favorites: OneDrive save failed: ${saved.error}`);
                 } catch (e) {
-                    if (e instanceof ProviderHttpError) logError(`favorites: OneDrive save failed: ${e.status}`);
-                    else logCatch('favorites:onedrive-save')(e);
+                    logCatch('favorites:onedrive-save')(e);
                 }
             }
             uploadRunning = false;
@@ -654,14 +654,18 @@ export function createFavorites(deps: FavoritesDeps, onChange: (origin?: 'sync' 
     const pullFavoritesFromOneDrive = async (signal?: AbortSignal): Promise<boolean> => {
         if (suppressSaveForTests || !deps.documents) return false;
         try {
-            const text = await deps.documents.read(DOCUMENT, signal);
-            signal?.throwIfAborted();
-            if (text === null) {
+            const read = await deps.documents.read(DOCUMENT, signal);
+            if (signal?.aborted) return false;
+            if (!read.ok) {
+                if (typeof read.error === 'number') logError(`favorites: OneDrive load failed: ${read.error}`);
+                return false;
+            }
+            if (read.value === null) {
                 loadedMembership = true;
                 return true;
             }
-            const server = parsePrimaryDocument(text, 'favorites:onedrive-load') as FavoritesData;
-            if (!server || !Array.isArray(server.favorites)) return false;
+            const server = read.value as FavoritesData;
+            if (!Array.isArray(server.favorites)) return false;
             const adopted = await commitEdit(() => {
                 if (signal?.aborted) return;
                 if (loadedMembership && (server.updatedAt || 0) <= data.updatedAt) return;
@@ -687,8 +691,7 @@ export function createFavorites(deps: FavoritesDeps, onChange: (origin?: 'sync' 
             return true;
         } catch (error) {
             if (signal?.aborted) return false;
-            if (error instanceof ProviderHttpError) logError(`favorites: OneDrive load failed: ${error.status}`);
-            else logCatch('favorites:onedrive-load')(error);
+            logCatch('favorites:onedrive-load')(error);
             return false;
         }
     };
@@ -841,6 +844,7 @@ export function createFavorites(deps: FavoritesDeps, onChange: (origin?: 'sync' 
         },
 
         async setFolderPinned(folder, pinned, roots) {
+            let current = true;
             await commitEdit(() => {
                 if (!folder.path.length) return;
                 // Recheck the live route at admission: another queued edit or refresh
@@ -849,7 +853,8 @@ export function createFavorites(deps: FavoritesDeps, onChange: (origin?: 'sync' 
                     const root = resolveWalkableRootForItemRef(folder, roots);
                     if (!root || (root.type === 'share' && root.connectionId !== folder.connectionId)
                         || walkFolder(root.folder, folder.path)?.id !== folder.itemId) {
-                        throw new Error('The folder has changed. Select it again.');
+                        current = false;
+                        return;
                     }
                 }
                 const pins = data.folderPins;
@@ -859,6 +864,7 @@ export function createFavorites(deps: FavoritesDeps, onChange: (origin?: 'sync' 
                 const folderPins = pinned ? normalizeFolderPins([...pins, folder]) : pins.filter(pin => !inBranch(pin));
                 if (folderPins.length !== pins.length || folderPins.some((pin, i) => pin !== pins[i])) return {folderPins};
             }, {origin: 'pins'});
+            return current;
         },
 
         _testOnlySuppressSave(suppress) {

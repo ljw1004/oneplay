@@ -10,8 +10,8 @@ struct IdentityGrant {
 
 /// The Keychain boundary. The account coordinator can validate binding and interrupted logout without a live Microsoft account.
 @MainActor protocol NativeIdentity {
-    func acquireSilent(home: String, force: Bool) async throws -> IdentityGrant
-    func acquireInteractive(home: String?, presenting: UIViewController) async throws -> IdentityGrant
+    func acquireSilent(home: String, force: Bool) async -> Result<IdentityGrant, NativeAccountError>
+    func acquireInteractive(home: String?, presenting: UIViewController) async -> Result<IdentityGrant, NativeAccountError>
     func cancelInteractive()
     func removePrivateAccounts() throws
 }
@@ -20,7 +20,10 @@ struct IdentityGrant {
     private let client: MSALPublicClientApplication
     private let scopes = ["Files.Read", "Files.ReadWrite.AppFolder"]
 
-    init() throws {
+    private let diagnostics: NativeDiagnostics
+
+    init(diagnostics: NativeDiagnostics) throws {
+        self.diagnostics = diagnostics
         let authority = try MSALAADAuthority(url: URL(string: "https://login.microsoftonline.com/consumers")!)
         let bundleID = Bundle.main.bundleIdentifier!
         let config = MSALPublicClientApplicationConfig(clientId: "e4adae2b-3cf8-4ce8-b59f-d341b3bacbf6",
@@ -31,34 +34,49 @@ struct IdentityGrant {
         client = try MSALPublicClientApplication(configuration: config)
     }
 
-    func acquireSilent(home: String, force: Bool) async throws -> IdentityGrant {
-        guard let account = try client.allAccounts().first(where: { $0.homeAccountId?.identifier == home }) else {
-            throw NativeAccountError.interactionRequired
-        }
-        let parameters = MSALSilentTokenParameters(scopes: scopes, account: account)
-        parameters.forceRefresh = force
-        let result = try await client.acquireTokenSilent(with: parameters)
-        guard result.account.homeAccountId?.identifier == home else { throw NativeAccountError.wrongAccount }
-        return IdentityGrant(homeID: home, accessToken: result.accessToken, expiresOn: result.expiresOn)
+    func acquireSilent(home: String, force: Bool) async -> Result<IdentityGrant, NativeAccountError> {
+        do {
+            guard let account = try client.allAccounts().first(where: { $0.homeAccountId?.identifier == home }) else {
+                return .failure(.interactionRequired)
+            }
+            let parameters = MSALSilentTokenParameters(scopes: scopes, account: account)
+            parameters.forceRefresh = force
+            let result = try await client.acquireTokenSilent(with: parameters)
+            guard result.account.homeAccountId?.identifier == home else { return .failure(.wrongAccount) }
+            return .success(IdentityGrant(homeID: home, accessToken: result.accessToken, expiresOn: result.expiresOn))
+        } catch { return .failure(recordFailure(error)) }
     }
 
-    func acquireInteractive(home: String?, presenting presenter: UIViewController) async throws -> IdentityGrant {
-        let web = MSALWebviewParameters(authPresentationViewController: presenter)
-        web.webviewType = .authenticationSession
-        let parameters = MSALInteractiveTokenParameters(scopes: scopes, webviewParameters: web)
-        if let home {
-            parameters.account = try client.allAccounts().first { $0.homeAccountId?.identifier == home }
-        } else {
-            // Local sign-out preserves the system browser's cookies. Let a fresh pairing choose a different account.
-            parameters.promptType = .selectAccount
-        }
-        let result = try await client.acquireToken(with: parameters)
-        guard let actual = result.account.homeAccountId?.identifier, !actual.isEmpty else { throw NativeAccountError.unavailable }
-        guard home == nil || actual == home else {
-            try client.remove(result.account)
-            throw NativeAccountError.wrongAccount
-        }
-        return IdentityGrant(homeID: actual, accessToken: result.accessToken, expiresOn: result.expiresOn)
+    func acquireInteractive(home: String?, presenting presenter: UIViewController) async -> Result<IdentityGrant, NativeAccountError> {
+        do {
+            let web = MSALWebviewParameters(authPresentationViewController: presenter)
+            web.webviewType = .authenticationSession
+            let parameters = MSALInteractiveTokenParameters(scopes: scopes, webviewParameters: web)
+            if let home {
+                parameters.account = try client.allAccounts().first { $0.homeAccountId?.identifier == home }
+            } else {
+                // Local sign-out preserves the system browser's cookies. Let a fresh pairing choose a different account.
+                parameters.promptType = .selectAccount
+            }
+            let result = try await client.acquireToken(with: parameters)
+            guard let actual = result.account.homeAccountId?.identifier, !actual.isEmpty else { return .failure(.unavailable) }
+            guard home == nil || actual == home else {
+                try client.remove(result.account)
+                return .failure(.wrongAccount)
+            }
+            return .success(IdentityGrant(homeID: actual, accessToken: result.accessToken, expiresOn: result.expiresOn))
+        } catch { return .failure(recordFailure(error)) }
+    }
+
+    /// SDK messages may contain credentials. Retain only numeric error codes and a bounded classification.
+    private func recordFailure(_ error: Error) -> NativeAccountError {
+        let ns = error as NSError
+        let cause = NativeAccountError.foreign(error)
+        let detail = (ns.userInfo[MSALInternalErrorCodeKey] as? NSNumber)?.stringValue ?? "-"
+        let status = (ns.userInfo[MSALHTTPResponseCodeKey] as? NSNumber)?.stringValue ?? "-"
+        let underlying = (ns.userInfo[NSUnderlyingErrorKey] as? NSError)?.code
+        diagnostics.record("MSAL result=\(cause.rawValue) code=\(ns.code) internal=\(detail) http=\(status) underlying=\(underlying.map(String.init) ?? "-")")
+        return cause
     }
 
     func cancelInteractive() { MSALPublicClientApplication.cancelCurrentWebAuthSession() }

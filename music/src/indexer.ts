@@ -9,17 +9,26 @@
  * Adapted from example/musicdata.ts and example/utils.ts.
  */
 
-import { log, logError, errorDetail } from './logger.js';
-import { readGraphJson, waitForMsWithAbort, type AuthFetch } from './auth.js';
-import { ProviderHttpError } from './provider.js';
+import { log, logError } from './logger.js';
+import { readGraphJsonResult, retryAfterMs, waitForMsWithAbort, type AuthFetch } from './auth.js';
+import type { Result } from './provider.js';
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
 export const SCHEMA_VERSION = 1;
+type Visibility = EventTarget & { readonly hidden: boolean };
 type ContentFollow = (location: string, signal: AbortSignal) => Promise<Response>;
-class IndexThrottleError extends Error {}
+/** A deadline belongs to the whole batch. HTTP 504 still gets ordinary build retries. */
+export type IndexFailure =
+    | {kind: 'cancelled' | 'deadline' | 'invalid' | 'unreadable'; message: string}
+    | {kind: 'http'; status: number; message: string}
+    | {kind: 'throttled'; status: number; message: string; delay: number};
+export type IndexResult = Result<MusicData, IndexFailure>;
+const cancelled = {ok: false, error: {kind: 'cancelled', message: 'Index cancelled'}} as const;
+const expired = {ok: false, error: {kind: 'deadline', message: 'Index batch timed out'}} as const;
+const invalid = (message: string) => ({ok: false, error: {kind: 'invalid', message}} as const);
 const AUDIO_RE = /\.(mp3|m4a|flac|wav|aac|ogg|wma)$/i;
 
 // ---------------------------------------------------------------------------
@@ -245,29 +254,26 @@ function createEndWorkItem(item: WorkItem): WorkItem {
  *
  * Adapted from example/utils.ts lines 41-62.
  */
-async function postprocessBatchResponse(response: any, followContent: ContentFollow, signal: AbortSignal): Promise<void> {
-    await Promise.all(response.responses.map(async (r: BatchResponse) => {
+async function postprocessBatchResponse(responses: BatchResponse[], followContent: ContentFollow, signal: AbortSignal): Promise<void> {
+    await Promise.all(responses.map(async r => {
         const redirect = r.status === 302;
-        const cacheRead = r.id.startsWith('cache-');
         try {
             if (redirect) {
                 const location = new Headers(r.headers).get('Location');
-                if (!location) throw new Error();
+                if (!location) { r.body = undefined; return; }
                 const rr = await followContent(location, signal);
                 r.status = rr.status;
-                r.body = rr.ok ? (cacheRead || rr.headers.get('Content-Type')?.includes('application/json')
-                    ? await rr.json() : await rr.text()) : undefined;
+                r.headers = Object.fromEntries(rr.headers);
+                r.body = rr.ok ? await rr.json() : undefined;
             } else if (r.status === 200 && typeof r.body === 'string'
                 && new Headers(r.headers).get('Content-Type')?.includes('application/json')) {
                 r.body = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(r.body), c => c.charCodeAt(0))));
             }
         } catch {
-            signal.throwIfAborted();
-            // Neither a signed Location nor a parser error quoting response bytes belongs in diagnostics.
-            const message = `batch ${redirect ? 'redirect follow failed' : 'response invalid encoded JSON'} id=${r.id} status=${r.status}`;
-            if (!cacheRead) throw new Error(message);
-            log(message);
-            r.body = undefined; // The authoritative children listing still suffices for indexing.
+            // A missing optional cache payload leaves the authoritative listing usable.
+            // Required listings are validated below. Never log a signed URL or body.
+            log(`batch ${redirect ? 'redirect follow failed' : 'response invalid encoded JSON'} id=${r.id} status=${r.status}`);
+            r.body = undefined;
         }
     }));
 }
@@ -275,6 +281,29 @@ async function postprocessBatchResponse(response: any, followContent: ContentFol
 // ---------------------------------------------------------------------------
 // Main indexing algorithm
 // ---------------------------------------------------------------------------
+
+/** A visibility wait belongs to the caller. The interrupted request deadline has expired. */
+async function waitUntilVisible(visibility: Visibility, cancel?: AbortSignal): Promise<void> {
+    while (visibility.hidden && !cancel?.aborted) {
+        await new Promise<void>(resolve => {
+            const wake = () => {
+                cancel?.removeEventListener('abort', wake);
+                visibility.removeEventListener('visibilitychange', wake);
+                resolve();
+            };
+            visibility.addEventListener('visibilitychange', wake);
+            cancel?.addEventListener('abort', wake);
+        });
+    }
+}
+
+/** Status drives the same policy at the envelope and subrequest levels. */
+function httpFailure(status: number, headers: Headers, operation: string): IndexFailure {
+    const message = `${operation} failed status=${status}`;
+    if (status !== 429 && status !== 503) return {kind: 'http', status, message};
+    const delay = retryAfterMs(headers) ?? (status === 429 ? 2000 : 10000);
+    return {kind: 'throttled', status, message, delay};
+}
 
 /**
  * One full indexing attempt (no full-build retry loop here).
@@ -292,50 +321,91 @@ async function buildIndexSingleAttempt(
     cacheNamespace: string,
     followContent: ContentFollow,
     cancel: AbortSignal | undefined,
+    visibility: Visibility | undefined,
     onBatchSuccess: (requestCount: number) => void,
-): Promise<MusicData> {
+): Promise<IndexResult> {
     const root: MusicFolder = { id: musicDriveItem.id, children: Object.create(null) };
     const toProcess: WorkItem[] = [];
     const toFetch: WorkItem[] = [createStartWorkItem(musicDriveItem, [], root, driveId, cacheNamespace)];
     const stats = { bytesFromCache: 0, bytesProcessed: 0, bytesTotal: musicDriveItem.size };
-    /** Bound a logical request including body, cache redirects, and throttle backoff. A
-     * mixed batch can contain idempotent cache PUTs. Once dispatched, let that HTTP exchange
-     * finish before acknowledging disconnect so a subsequent DELETE follows its writer. */
-    async function sendBatch(requests: BatchRequest[]): Promise<{ responses: BatchResponse[] }> {
-        const deadline = AbortSignal.timeout(45_000);
-        const signal = cancel ? AbortSignal.any([cancel, deadline]) : deadline;
-        const httpSignal = requests.some(r => r.method === 'PUT') ? deadline : signal;
-        try {
-            for (let attempt = 1; ; attempt++) {
-                signal.throwIfAborted();
-                const r = await authFetch('https://graph.microsoft.com/v1.0/$batch', false, {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ requests }), signal: httpSignal,
-                });
-                httpSignal.throwIfAborted();
-                const page = r.ok ? await readGraphJson(r, 'batch POST') : undefined;
-                signal.throwIfAborted(); // A dispatched PUT has now delivered its subresponse.
-                if (r.ok && !Array.isArray(page?.responses)) throw new Error(`batch POST missing responses[] status=${r.status}`);
-                const throttled = r.ok
-                    ? page.responses.find((sub: BatchResponse) => !sub.id.startsWith('cache-')
-                        && (sub.status === 429 || sub.status === 503))
-                    : undefined;
-                const status = throttled?.status ?? r.status;
-                if (status !== 429 && status !== 503) {
-                    if (!r.ok) throw new ProviderHttpError(status, `batch POST failed status=${status}`);
-                    await postprocessBatchResponse(page, followContent, signal);
-                    signal.throwIfAborted();
-                    return page;
-                }
-                if (attempt === 3) throw new IndexThrottleError(`batch POST still throttled status=${status} after ${attempt} attempts`);
-                const headers = throttled ? new Headers(throttled.headers) : r.headers;
-                const retryAfter = headers.get('Retry-After');
-                const delay = retryAfter !== null && /^\d+$/.test(retryAfter) ? Number(retryAfter) : status === 429 ? 2 : 10;
-                await waitForMsWithAbort(Math.min(delay, 45) * 1000, signal);
+    /** Validate the envelope before attributing any work to this batch. A
+     * dispatched PUT drains through its body even if a share is disconnected. */
+    async function exchange(requests: BatchRequest[], signal: AbortSignal): Promise<Result<BatchResponse[], IndexFailure>> {
+        const response = await authFetch('https://graph.microsoft.com/v1.0/$batch', false, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ requests }), signal,
+        });
+        if (!response.ok) return {ok: false, error: httpFailure(response.status, response.headers, 'batch POST')};
+        const page = await readGraphJsonResult(response, 'batch POST');
+        if (!page.ok) return {ok: false, error: {kind: page.error, message: 'Cannot read batch response'}};
+        if (cancel?.aborted) return cancelled;
+        const responses: BatchResponse[] = page.value?.responses;
+        const ids = new Set(requests.map(r => r.id));
+        if (!Array.isArray(responses) || responses.some(r => !ids.delete(r?.id) || !Number.isInteger(r.status))) {
+            return invalid('Invalid batch responses');
+        }
+        await postprocessBatchResponse(responses, followContent, signal);
+        // Honor the longest Retry-After. Optional cache reads do not gate indexing.
+        let throttle: Extract<IndexFailure, {kind: 'throttled'}> | undefined;
+        for (const r of responses) {
+            if (r.id.startsWith('cache-') || (r.status !== 429 && r.status !== 503)) continue;
+            const failure = httpFailure(r.status, new Headers(r.headers), r.id);
+            if (failure.kind === 'throttled' && (!throttle || failure.delay > throttle.delay)) throttle = failure;
+        }
+        if (throttle) return {ok: false, error: throttle};
+        for (const request of requests) {
+            if (!request.id.startsWith('children-')) continue;
+            const listing = responses.find(r => r.id === request.id);
+            if (listing && listing.status !== 200) {
+                return {ok: false, error: httpFailure(listing.status, new Headers(listing.headers), request.id)};
             }
-        } catch (error) {
-            signal.throwIfAborted(); // Preserve the distinction between timeout and user cancellation.
-            throw error;
+            if (!Array.isArray(listing?.body?.value)) return invalid(`Invalid children listing id=${request.id}`);
+        }
+        return {ok: true, value: responses};
+    }
+
+    /** Each exchange owns its visibility observation. Backoff consumes the
+     * same finite budget whether a 503 came from Graph or the transport. */
+    async function sendBatch(requests: BatchRequest[]): Promise<Result<BatchResponse[], IndexFailure>> {
+        let deadline = AbortSignal.timeout(45_000);
+        const writes = requests.some(r => r.method === 'PUT');
+        let throttles = 0;
+        while (true) {
+            if (cancel?.aborted) return cancelled;
+            if (deadline.aborted) return expired;
+            const signal = cancel ? AbortSignal.any([cancel, deadline]) : deadline;
+            let interrupted = visibility?.hidden;
+            const recordHide = () => { if (visibility?.hidden) interrupted = true; };
+            visibility?.addEventListener('visibilitychange', recordHide);
+            let result: Result<BatchResponse[], IndexFailure>;
+            try {
+                result = await exchange(requests, writes ? deadline : signal);
+            } catch (error) {
+                if (cancel?.aborted) return cancelled;
+                if (!deadline.aborted) throw error;
+                result = expired;
+            } finally {
+                visibility?.removeEventListener('visibilitychange', recordHide);
+            }
+            if (cancel?.aborted) return cancelled;
+            if (deadline.aborted) result = expired;
+
+            if (result.ok) return result;
+            const failure = result.error;
+            const throttled = failure.kind === 'throttled';
+            if (throttled && ++throttles >= 3) return result;
+            const resume = interrupted && (failure.kind === 'unreadable' || failure.kind === 'deadline'
+                || (failure.kind === 'http' && failure.status === 504) || (throttled && failure.status === 503));
+            if (resume) log('index: interrupted batch, retrying when visible');
+            if (throttled) {
+                await waitForMsWithAbort(Math.min(failure.delay, 45_000), signal).catch(() => {});
+                if (cancel?.aborted) return cancelled;
+                if (deadline.aborted || failure.delay > 45_000) return expired;
+            }
+            if (resume && visibility) {
+                await waitUntilVisible(visibility, cancel);
+                deadline = AbortSignal.timeout(45_000);
+            } else if (!throttled) return result;
         }
     }
 
@@ -348,18 +418,13 @@ async function buildIndexSingleAttempt(
     };
 
     while (true) {
-        cancel?.throwIfAborted();
+        if (cancel?.aborted) return cancelled;
         const item = toProcess.shift();
 
         if (item && item.state === 'START') {
             // ==================== PROCESS START ====================
             const cacheResult = item.responses[`cache-${item.data.folder.id}`];
             const childrenResult = item.responses[`children-${item.data.folder.id}`];
-
-            if (childrenResult.status !== 200 || !Array.isArray(childrenResult.body?.value)) {
-                throw new ProviderHttpError(childrenResult.status,
-                    `children listing failed id=${childrenResult.id} status=${childrenResult.status}`);
-            }
 
             if (cacheResult?.status === 200 && isCurrentIndex(cacheResult.body, item.driveItem)) {
                 stats.bytesFromCache += item.data.size;
@@ -370,6 +435,8 @@ async function buildIndexSingleAttempt(
 
             // One $top=10000 listing per folder is the deliberate M3 indexing tradeoff.
             for (const child of childrenResult.body.value) {
+                if (!child || typeof child.id !== 'string' || !child.id || typeof child.name !== 'string'
+                    || !child.name || !Number.isFinite(child.size)) return invalid('Invalid child metadata');
                 if (child.folder) {
                     const newFolder: MusicFolder = { id: child.id, children: Object.create(null) };
                     (item.data.folder.children as any)[child.name] = newFolder;
@@ -398,7 +465,7 @@ async function buildIndexSingleAttempt(
 
             // Every child completes exactly once, whether enumerated or read from cache.
             const parent = item.parent;
-            if (!parent) return item.data;
+            if (!parent) return {ok: true, value: item.data};
             (parent.data.folder.children as Record<string, MusicFolder | MusicFile>)[item.driveItem.name] = item.data.folder;
             if (--parent.remainingSubfolders === 0) toFetch.unshift(createEndWorkItem(parent));
 
@@ -415,10 +482,11 @@ async function buildIndexSingleAttempt(
 
             if (!requests.length) throw new Error('Index queue exhausted before completing the root');
             const batchResult = await sendBatch(requests);
+            if (!batchResult.ok) return batchResult;
             onBatchSuccess(requests.length);
 
             // Distribute responses to their WorkItems
-            for (const r of batchResult.responses) {
+            for (const r of batchResult.value) {
                 const owner = thisFetch.find(w => w.requests.some(req => req.id === r.id))!;
                 owner.responses[r.id] = r;
             }
@@ -443,49 +511,29 @@ export async function buildIndex(
     cacheNamespace: string,
     followContent: ContentFollow = (url, signal) => fetch(url, { signal, credentials: 'omit' }),
     signal?: AbortSignal,
-): Promise<MusicData> {
+    visibility?: Visibility,
+): Promise<IndexResult> {
+    const source = cacheNamespace === 'primary' ? 'primary' : 'share';
     let poisonCount = 0;
     let attemptNo = 0;
     while (true) {
         attemptNo++;
-        try {
-            return await buildIndexSingleAttempt(
-                musicDriveItem,
-                onProgress,
-                authFetch,
-                driveId,
-                cacheNamespace,
-                followContent,
-                signal,
-                (requestCount) => {
-                    if (poisonCount === 0) return;
-                    poisonCount = 0;
-                    log(
-                        `index retry poison reset attempt=${attemptNo} `
-                        + `index=${cacheNamespace === 'primary' ? 'primary' : 'share'} requestCount=${requestCount}`
-                    );
-                },
-            );
-        } catch (e) {
-            signal?.throwIfAborted();
-            if (e instanceof IndexThrottleError || (e instanceof Error && e.name === 'TimeoutError')) throw e;
-            poisonCount++;
-            // A repeatable failure after the same successful batch must still terminate.
-            const exhausted = poisonCount >= 3 || attemptNo >= 6;
-            const action = exhausted ? 'abandon' : 'retry';
-            logError(
-                `index retry poison increment attempt=${attemptNo} action=${action} `
-                + `poison=${poisonCount}/3 index=${cacheNamespace === 'primary' ? 'primary' : 'share'} `
-                + `reason=retry-all-failures: ${errorDetail(e)}`
-            );
-            if (exhausted) {
-                logError(
-                    `index retry abandon poison=${poisonCount}/3 `
-                    + `index=${cacheNamespace === 'primary' ? 'primary' : 'share'} `
-                    + (poisonCount >= 3 ? 'reason=3 consecutive failures' : 'reason=6 build attempts')
-                );
-                throw e;
-            }
-        }
+        const result = await buildIndexSingleAttempt(
+            musicDriveItem, onProgress, authFetch, driveId, cacheNamespace, followContent, signal, visibility,
+            requestCount => {
+                if (poisonCount === 0) return;
+                poisonCount = 0;
+                log(`index retry poison reset attempt=${attemptNo} index=${source} requestCount=${requestCount}`);
+            },
+        );
+        if (signal?.aborted) return cancelled;
+        if (result.ok || result.error.kind === 'cancelled' || result.error.kind === 'throttled'
+            || result.error.kind === 'deadline') return result;
+        poisonCount++;
+        // A repeatable failure after the same successful batch must still terminate.
+        const exhausted = poisonCount >= 3 || attemptNo >= 6;
+        logError(`index retry poison increment attempt=${attemptNo} action=${exhausted ? 'abandon' : 'retry'} `
+            + `poison=${poisonCount}/3 index=${source} reason=${result.error.kind}: ${result.error.message}`);
+        if (exhausted) return result;
     }
 }

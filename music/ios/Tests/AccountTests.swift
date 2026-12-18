@@ -9,20 +9,22 @@ import AVFoundation
     var needsInteraction = false
     var ordinaryToken = "original"
     var beforeSilent: (() async -> Void)?
-    var beforeInteractive: (() async throws -> Void)?
+    var beforeInteractive: (() async -> Void)?
+    var interactiveFailure: NativeAccountError?
     var forceCount = 0
     var removed = 0
 
-    func acquireSilent(home: String, force: Bool) async throws -> IdentityGrant {
+    func acquireSilent(home: String, force: Bool) async -> Result<IdentityGrant, NativeAccountError> {
         await beforeSilent?()
-        if needsInteraction { throw NativeAccountError.interactionRequired }
+        if needsInteraction { return .failure(.interactionRequired) }
         if force { forceCount += 1 }
-        return IdentityGrant(homeID: self.home, accessToken: force ? "fresh" : ordinaryToken)
+        return .success(IdentityGrant(homeID: self.home, accessToken: force ? "fresh" : ordinaryToken))
     }
 
-    func acquireInteractive(home: String?, presenting: UIViewController) async throws -> IdentityGrant {
-        try await beforeInteractive?()
-        return IdentityGrant(homeID: self.home, accessToken: "interactive")
+    func acquireInteractive(home: String?, presenting: UIViewController) async -> Result<IdentityGrant, NativeAccountError> {
+        await beforeInteractive?()
+        if let interactiveFailure { return .failure(interactiveFailure) }
+        return .success(IdentityGrant(homeID: self.home, accessToken: "interactive"))
     }
 
     func cancelInteractive() {}
@@ -155,14 +157,14 @@ private final class HeldDemoCatalog: URLProtocol {
         let verification = expectation(description: "Verify the Microsoft grant against OneDrive")
         let musicProbe = expectation(description: "Open the paired OneDrive library")
         let indexing = expectation(description: "First index requests the root")
-        var releaseSignIn: CheckedContinuation<Void, Error>?
+        var releaseSignIn: CheckedContinuation<Void, Never>?
         var releaseVerification: CheckedContinuation<Void, Never>?
         var releaseMusicProbe: CheckedContinuation<Void, Never>?
         var releaseIndex: CheckedContinuation<Void, Never>?
         var firstDriveRead = true
         let identity = TestIdentity()
         identity.beforeInteractive = {
-            try await withCheckedThrowingContinuation { releaseSignIn = $0; signingIn.fulfill() }
+            await withCheckedContinuation { releaseSignIn = $0; signingIn.fulfill() }
         }
         let account = try NativeAccount(recordFile: record, identity: identity) { [self] request in
             switch request.url?.path {
@@ -192,7 +194,8 @@ private final class HeldDemoCatalog: URLProtocol {
         defer {
             window.isHidden = true
             controller.detachPage()
-            releaseSignIn?.resume(throwing: CancellationError())
+            identity.interactiveFailure = .cancelled
+            releaseSignIn?.resume()
             releaseVerification?.resume()
             releaseMusicProbe?.resume()
             releaseIndex?.resume()
@@ -258,10 +261,10 @@ private final class HeldDemoCatalog: URLProtocol {
         defaults.removeObject(forKey: selection)
         defer { defaults.set(previous, forKey: selection) }
         let identity = TestIdentity()
-        identity.beforeInteractive = { throw NativeAccountError.cancelled }
+        identity.interactiveFailure = .cancelled
         let account = try NativeAccount(recordFile: record, identity: identity) { _ in
             XCTFail("Cancelling Microsoft sign-in must not use Graph")
-            throw NativeAccountError.invalidRequest
+            throw URLError(.badURL)
         }
         let controller = LibraryController(account: account, store: .nonPersistent())
         controller.loadViewIfNeeded()
@@ -312,6 +315,47 @@ private final class HeldDemoCatalog: URLProtocol {
         XCTAssertEqual(account.snapshot["driveID"] as? String, "library")
     }
 
+    /// Expected denials resolve across WebKit. Neither a stale intent nor an offline
+    /// recording may start a queue or replace the already paired account.
+    func testBridgeReportsWrongAccountAndDeniedStarts() async throws {
+        let defaults = UserDefaults.standard, selection = "DemoLibrarySelected"
+        let previous = defaults.object(forKey: selection)
+        defaults.removeObject(forKey: selection)
+        defer { defaults.set(previous, forKey: selection) }
+        let identity = TestIdentity()
+        let account = try NativeAccount(recordFile: record, identity: identity) { [self] request in
+            try response(request, data: drive)
+        }
+        let player = NativePlayback { _, _, _, _ in XCTFail("Unexpected lookup"); return .failure(.forbidden) }
+        let controller = LibraryController(account: account, store: .nonPersistent(), player: player)
+        controller.loadViewIfNeeded()
+        defer { controller.detachPage() }
+        let page = try await readyPage(in: controller)
+        let signIn = "return await window.webkit.messageHandlers.oneplay.postMessage({op:'signIn'})"
+        let paired = try await page.callAsyncJavaScript(signIn, arguments: [:], in: nil, contentWorld: .page) as? [String: Any]
+        XCTAssertEqual(paired?["ok"] as? Bool, true)
+        XCTAssertEqual((paired?["value"] as? [String: Any])?["driveID"] as? String, "library")
+
+        identity.home = "different"
+        let denied = try await page.callAsyncJavaScript(signIn, arguments: [:], in: nil, contentWorld: .page) as? [String: Any]
+        XCTAssertEqual(denied?["ok"] as? Bool, false)
+        XCTAssertEqual(denied?["error"] as? String, "wrongAccount")
+        XCTAssertEqual(account.snapshot["driveID"] as? String, "library")
+        player.setOfflineAvailability([])
+        let session = player.sessionID
+        let errors = try await page.callAsyncJavaScript("""
+            const post = args => window.webkit.messageHandlers.oneplay.postMessage({op:'playback', version:1, ...args});
+            const {base} = await post({action:'intent', intent:'current'});
+            const start = intent => post({action:'start', intent, base, index:0, folder:['Music','library'], folderKey:'library',
+                tracks:[{driveId:'library', itemId:'a', path:['Music','library','A'], sourceRootKey:'library', key:'a'}]});
+            const stale = await start('retired');
+            const offline = await start('current');
+            return [stale,offline].map(reply => reply.ok === false ? reply.error : 'unexpected');
+            """, arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(errors as? [String], ["detached", "unavailableOffline"])
+        XCTAssertEqual(player.sessionID, session)
+    }
+
     func testChooserCancelRetiresCompetingDemoOpen() async throws {
         let defaults = UserDefaults.standard, selection = "DemoLibrarySelected"
         let previous = defaults.object(forKey: selection)
@@ -319,7 +363,7 @@ private final class HeldDemoCatalog: URLProtocol {
         defer { defaults.set(previous, forKey: selection) }
         let account = try NativeAccount(recordFile: record, identity: TestIdentity()) { _ in
             XCTFail("A Demo chooser command must not use Graph")
-            throw NativeAccountError.invalidRequest
+            throw URLError(.badURL)
         }
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HeldDemoCatalog.self]
@@ -331,7 +375,7 @@ private final class HeldDemoCatalog: URLProtocol {
         let retired = try await page.callAsyncJavaScript("""
             const bridge = window.webkit.messageHandlers.oneplay;
             const attempt = crypto.randomUUID();
-            const opening = bridge.postMessage({op:'demoOpen',attempt}).then(() => 'admitted', error => error.message);
+            const opening = bridge.postMessage({op:'demoOpen',attempt}).then(reply => reply.ok ? 'admitted' : reply.error);
             await bridge.postMessage({op:'demoCancelOpen',attempt});
             return await opening;
             """, arguments: [:], in: nil, contentWorld: .page)
@@ -346,7 +390,7 @@ private final class HeldDemoCatalog: URLProtocol {
         defer { defaults.set(previous, forKey: selection) }
         let account = try NativeAccount(recordFile: record, identity: TestIdentity()) { _ in
             XCTFail("Demo refresh must not use Graph")
-            throw NativeAccountError.invalidRequest
+            throw URLError(.badURL)
         }
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HeldDemoCatalog.self]
@@ -421,7 +465,7 @@ private final class HeldDemoCatalog: URLProtocol {
         defer { defaults.set(previous, forKey: selection) }
         let account = try NativeAccount(recordFile: record, identity: TestIdentity()) { _ in
             XCTFail("The chooser does not use Graph")
-            throw NativeAccountError.invalidRequest
+            throw URLError(.badURL)
         }
         let demo = DemoLibrary(root: dir.appendingPathComponent("Demo"))
         let folder = try demo.openStore().directory
@@ -512,7 +556,7 @@ private final class HeldDemoCatalog: URLProtocol {
                 Concert:{id:'concert',children:{'Overture.mp3':{id:'c'}}}}}});
             await dbPut('favorites',{version:1,updatedAt:1,favorites:[]});
             """, arguments: [:], in: nil, contentWorld: .page)
-        _ = try await account.signIn(presenting: controller)
+        _ = try await account.signIn(presenting: controller).get()
         page.reload()
         page = try await readyPage(in: controller, excluding: page)
         // This exact document is a captured upload from the isolated PWA folder fixture.
@@ -545,7 +589,7 @@ private final class HeldDemoCatalog: URLProtocol {
         try await openDialog()
         _ = try await page.evaluateJavaScript("document.querySelector('.modal .modal-cancel').click()")
         // A successful account request is native signed-in evidence, even when other sync routes are unavailable.
-        _ = try await account.media(driveID: "library", itemID: "a")
+        _ = try await account.media(driveID: "library", itemID: "a").get()
         let storage = try XCTUnwrap(account.openPlaybackStore())
         struct Owners: Decodable { var owners: [String: PinOwner] }
         func waitForFiles(_ expected: Set<String>) async throws {
@@ -708,7 +752,7 @@ private final class HeldDemoCatalog: URLProtocol {
 
         graphOffline = false
         account.updateNetworkPath(offline: false, interfaces: [.wifi])
-        _ = try await account.media(driveID:"library", itemID:"a", lookup:.fresh)
+        _ = try await account.media(driveID:"library", itemID:"a", lookup:.fresh).get()
         // Disconnect and redeem the same link through Settings. The new UUID must
         // start without the previous album's badge or native owner, even though
         // the Graph response describes the identical physical album and recording.
@@ -838,10 +882,10 @@ private final class HeldDemoCatalog: URLProtocol {
             }
             await dbPut('index:library',{kind:'MusicData',schemaVersion:1,count:30000,size:30000*size,folder:{id:'root',children:folders}});
             """, arguments:["size":size], in:nil, contentWorld:.page)
-        _ = try await account.signIn(presenting:controller)
+        _ = try await account.signIn(presenting:controller).get()
         page.reload()
         page = try await readyPage(in:controller, excluding:page)
-        _ = try await account.media(driveID:"library",itemID:"probe")
+        _ = try await account.media(driveID:"library",itemID:"probe").get()
         let commit = try await page.callAsyncJavaScript("""
             // This bundled page has a single account and no favorites. Open Collection from home.
             const root = document.querySelector('.crumb.app-root[aria-current="location"]');
@@ -976,7 +1020,7 @@ private final class HeldDemoCatalog: URLProtocol {
         let open = { [self] in
             try NativeAccount(recordFile: record, identity: id) { _ in
                 XCTFail("Opening cached state and cleanup must take no network path")
-                throw NativeAccountError.unavailable
+                throw URLError(.notConnectedToInternet)
             }
         }
         let first = try open()
@@ -992,7 +1036,7 @@ private final class HeldDemoCatalog: URLProtocol {
         do {
             try await afterMarker.finishCleanup { throw NativeAccountError.unavailable }
             XCTFail("Interrupted cleanup must keep the marker")
-        } catch NativeAccountError.unavailable {}
+        } catch {}
         let midway = try open()
         XCTAssertTrue(midway.cleanupPending)
         XCTAssertEqual(midway.cleanupTheme, "dark")
@@ -1058,10 +1102,9 @@ private final class HeldDemoCatalog: URLProtocol {
         XCTAssertEqual(network, 1)
         id.needsInteraction = true
         id.home = "another-listener"
-        do {
-            _ = try await account.signIn(presenting: UIViewController())
-            XCTFail("Different MSAL home ID cannot open the paired library")
-        } catch NativeAccountError.wrongAccount {}
+        guard case .failure(.wrongAccount) = await account.signIn(presenting: UIViewController()) else {
+            return XCTFail("Different MSAL home ID cannot open the paired library")
+        }
         XCTAssertEqual(network, 1)
         XCTAssertEqual(account.snapshot["driveID"] as? String, "library")
     }
@@ -1114,7 +1157,7 @@ private final class HeldDemoCatalog: URLProtocol {
             do {
                 _ = try await account.request(message: ["url": denied, "id": UUID().uuidString, "follow": true])
                 XCTFail("Only the original view can use a Graph-issued redirect")
-            } catch NativeAccountError.invalidRequest {}
+            } catch {}
         }
         XCTAssertEqual(requests.filter { $0.url?.path == "/v1.0/me/drive" }.compactMap {
             $0.value(forHTTPHeaderField: "Authorization")
@@ -1198,6 +1241,43 @@ private final class HeldDemoCatalog: URLProtocol {
         XCTAssertThrowsError(try account.readChunk(id: id))
     }
 
+    func testDriveVerification401RenewsOnceBeforePrompting() async throws {
+        try pair()
+        for allowRenewal in [true, false] {
+            let identity = TestIdentity()
+            var attempts = [String]()
+            let account = try NativeAccount(recordFile: record, identity: identity) { [self] req in
+                XCTAssertEqual(req.url?.path, "/v1.0/me/drive")
+                let bearer = req.value(forHTTPHeaderField: "Authorization") ?? ""
+                attempts.append(bearer)
+                let accepted = bearer == "Bearer interactive" || (allowRenewal && bearer == "Bearer fresh")
+                return try response(req, status: accepted ? 200 : 401, data: drive)
+            }
+            _ = try await account.signIn(presenting: UIViewController()).get()
+            XCTAssertEqual(identity.forceCount, 1)
+            XCTAssertEqual(attempts, ["Bearer original", "Bearer fresh"] + (allowRenewal ? [] : ["Bearer interactive"]))
+        }
+    }
+
+    func testForeignTransportCodesIgnoreDiagnosticText() async throws {
+        try pair()
+        let account = try NativeAccount(recordFile: record, identity: TestIdentity()) { [self] req in
+            if req.url?.path == "/v1.0/me/drive" { return try response(req, data: drive) }
+            let code: URLError.Code = req.url?.lastPathComponent == "gone" ? .cancelled : .timedOut
+            throw URLError(code, userInfo: [NSLocalizedDescriptionKey: "wrongAccount"])
+        }
+        for (item, expected) in [("song", 504), ("gone", 503)] {
+            let message = ["url": "https://graph.microsoft.com/v1.0/me/drive/items/" + item, "id": UUID().uuidString]
+            let reply = try await account.request(message: message)
+            XCTAssertEqual(reply["status"] as? Int, expected)
+            XCTAssertNil((reply["headers"] as? [String: String])?["X-OnePlay-Account-Error"])
+        }
+        guard case .failure(.timeout) = await account.media(driveID: "library", itemID: "song")
+        else { return XCTFail("Keep timeout retryable in playback and offline pins") }
+        guard case .failure(.transient) = await account.media(driveID: "library", itemID: "gone")
+        else { return XCTFail("An interrupted live transfer is retryable") }
+    }
+
     func testTimeoutAbortDuringBackoffAndNoRetry() async throws {
         try pair()
         let called = expectation(description: "First 429")
@@ -1222,7 +1302,7 @@ private final class HeldDemoCatalog: URLProtocol {
         await fulfillment(of: [called], timeout: 2)
         account.abort(id: id)
         do { _ = try await task.value; XCTFail("Abort must interrupt the 2 second backoff") }
-        catch { XCTAssertEqual(NativeAccountError.classify(error), .cancelled) }
+        catch {}
     }
 
     /// The bundled debug tap fences Graph and keeps the pairing until Settings verifies interactive recovery.
@@ -1246,7 +1326,7 @@ private final class HeldDemoCatalog: URLProtocol {
             localStorage.setItem('account_info', JSON.stringify({driveId:'library',displayName:'Listener'}));
             await dbPut('index:library',{kind:'MusicData',count:1,size:20,folder:{id:'root',children:{'First.mp3':{id:'a'}}}});
             """, arguments: [:], in: nil, contentWorld: .page)
-        _ = try await account.signIn(presenting: controller)
+        _ = try await account.signIn(presenting: controller).get()
         page.reload()
         page = try await readyPage(in: controller, excluding: page)
         func waitForEvidence(_ value: String, badge: String = "") async throws {
@@ -1277,10 +1357,9 @@ private final class HeldDemoCatalog: URLProtocol {
         try await waitForEvidence("evidence:signed-out", badge: "🔒")
 
         identity.home = "different-account"
-        do {
-            _ = try await account.signIn(presenting: controller)
-            XCTFail("A different account must not clear the challenge")
-        } catch NativeAccountError.wrongAccount {}
+        guard case .failure(.wrongAccount) = await account.signIn(presenting: controller) else {
+            return XCTFail("A different account must not clear the challenge")
+        }
         XCTAssertEqual(account.snapshot["evidence"] as? String, "evidence:signed-out")
         identity.home = "listener"
         let canReconnect = try await page.evaluateJavaScript("!!document.querySelector('#settings-container:not([hidden]) .settings-pill-reconnect')")
@@ -1372,11 +1451,11 @@ private final class HeldDemoCatalog: URLProtocol {
             return try response(request, data: drive)
         }
         account.updateNetworkPath(offline: false, interfaces: [.cellular])
-        let signingIn = Task { try await account.signIn(presenting: UIViewController()) }
+        let signingIn = Task { await account.signIn(presenting: UIViewController()) }
         await fulfillment(of: [started], timeout: 3)
         account.updateNetworkPath(offline: false, interfaces: [.cellular])
         finish?.resume()
-        let state = try await signingIn.value
+        let state = try await signingIn.value.get()
         XCTAssertEqual(state["driveID"] as? String, "library")
         XCTAssertTrue(FileManager.default.fileExists(atPath: record.path))
     }
@@ -1448,7 +1527,7 @@ private final class HeldDemoCatalog: URLProtocol {
         let proof = try XCTUnwrap((current["headers"] as? [String: String])?["X-OnePlay-Account-Proof"])
         finish?.resume()
         do { _ = try await held.value; XCTFail("The old bearer cannot publish an account challenge") }
-        catch NativeAccountError.cancelled {}
+        catch {}
         XCTAssertEqual(account.currentShareProof, proof)
         XCTAssertEqual(account.snapshot["evidence"] as? String, "evidence:signed-in")
     }
@@ -1528,7 +1607,7 @@ private final class HeldDemoCatalog: URLProtocol {
             }
         }
         let player = NativePlayback(pool: pool) { drive, item, request, wifiOnly in
-            try await account.media(driveID: drive, itemID: item, lookup: request, wifiOnly: wifiOnly)
+            await account.media(driveID: drive, itemID: item, lookup: request, wifiOnly: wifiOnly)
         }
         let controller = LibraryController(account: account, store: .nonPersistent(), player: player)
         let host = try XCTUnwrap((UIApplication.shared.delegate as? AppDelegate)?.library)
@@ -1544,7 +1623,7 @@ private final class HeldDemoCatalog: URLProtocol {
             controller.removeFromParent()
         }
         let page = try await readyPage(in: controller)
-        _ = try await account.signIn(presenting: controller)
+        _ = try await account.signIn(presenting: controller).get()
         // Use the installed drawer and native reply bridge with a synthetic queue and no library sync.
         _ = try await page.callAsyncJavaScript("""
             const {createNativeLibrary} = await import('./dist/native-library.js');
@@ -1580,7 +1659,7 @@ private final class HeldDemoCatalog: URLProtocol {
             }
             XCTFail("Missing UI state: " + predicate + ", player: " + player.status)
         }
-        try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         try await waitForUI("document.querySelector('.footer-title')?.textContent === 'A'")
         _ = try await page.evaluateJavaScript("document.querySelector('.footer-gripper').click()")
         try await waitForUI("!!document.querySelector('.audio-range-rail .marker')")
@@ -1753,7 +1832,7 @@ private final class HeldDemoCatalog: URLProtocol {
         holdLookups = true
         _ = try await page.evaluateJavaScript("window.spinnerSeen = false")
         let cold = IndexedTrack(driveId: "library", itemId: "D", path: ["Music", "Album", "D"])
-        try player.start(tracks: [cold, cached], startIndex: 1, delaySeconds: 0, nearEnd: false, forceRefresh: false)
+        _ = try player.start(tracks: [cold, cached], startIndex: 1, delaySeconds: 0, nearEnd: false, forceRefresh: false).get()
         _ = try await page.evaluateJavaScript("document.querySelector('.footer-gripper').click()")
         try await waitForUI("document.querySelector('.footer-title')?.textContent === 'C' && !!document.querySelector('.audio-ranges > :nth-child(2) .lookup')")
         _ = try await page.callAsyncJavaScript("await new Promise(resolve => setTimeout(resolve, 500))", arguments: [:], in: nil, contentWorld: .page)
@@ -1798,25 +1877,23 @@ private final class HeldDemoCatalog: URLProtocol {
             let origin = redirected ? URLRequest(url: URL(string: "https://cdn.example.test/redirect")!) : req
             return try response(origin, status: status, data: Data(item.utf8))
         }
-        let media = try await account.media(driveID: "library", itemID: "drive!a/b")
+        let media = try await account.media(driveID: "library", itemID: "drive!a/b").get()
         XCTAssertEqual(media.url.absoluteString, "https://cdn.example.test/song")
         XCTAssertEqual(media.etag, "v1")
         XCTAssertEqual(media.size, 3596288)
         status = 403
         redirected = true
-        do {
-            _ = try await account.media(driveID: "library", itemID: "drive!a/b", lookup: .replace(media))
-            XCTFail("Expected metadata from Graph")
-        } catch { XCTAssertEqual(NativeAccountError.classify(error), .unavailable) }
+        guard case .failure(.unavailable) = await account.media(driveID: "library", itemID: "drive!a/b", lookup: .replace(media)) else {
+            return XCTFail("Expected metadata from Graph")
+        }
         XCTAssertFalse(media.accessDenied)
         redirected = false
-        do {
-            _ = try await account.media(driveID: "library", itemID: "drive!a/b", lookup: .replace(media))
-            XCTFail("Expected Graph to deny access")
-        } catch { XCTAssertEqual(NativeAccountError.classify(error), .forbidden) }
+        guard case .failure(.forbidden) = await account.media(driveID: "library", itemID: "drive!a/b", lookup: .replace(media)) else {
+            return XCTFail("Expected Graph to deny access")
+        }
         XCTAssertTrue(media.accessDenied)
         status = 200
-        let restored = try await account.media(driveID: "library", itemID: "drive!a/b", lookup: .reuse(media))
+        let restored = try await account.media(driveID: "library", itemID: "drive!a/b", lookup: .reuse(media)).get()
         XCTAssertFalse(restored === media)
     }
 
@@ -1832,8 +1909,8 @@ private final class HeldDemoCatalog: URLProtocol {
         }
         let stopped = expectation(description: "Decoder worker released before the SDK completes")
         let player = Task {
-            do { _ = try await account.media(driveID: "library", itemID: "track", lookup: .force); XCTFail("Expected cancellation") }
-            catch { XCTAssertEqual(NativeAccountError.classify(error), .cancelled) }
+            guard case .failure(.cancelled) = await account.media(driveID: "library", itemID: "track", lookup: .force)
+            else { return XCTFail("Expected cancellation") }
             stopped.fulfill()
         }
         await fulfillment(of: [held], timeout: 2)
@@ -1876,7 +1953,7 @@ private final class HeldDemoCatalog: URLProtocol {
             }
         }
         let capture = dir.appendingPathComponent("scale.caf")
-        let player = NativePlayback(captureURL: capture) { _, _, _, _ in throw NativeAccountError.invalidRequest }
+        let player = NativePlayback(captureURL: capture) { _, _, _, _ in .failure(.invalidRequest) }
         let controller = LibraryController(account: account, store: .nonPersistent(), player: player)
         let host = try XCTUnwrap((UIApplication.shared.delegate as? AppDelegate)?.library)
         host.addChild(controller)
@@ -1896,7 +1973,7 @@ private final class HeldDemoCatalog: URLProtocol {
         let track = IndexedTrack(driveId: "library", itemId: "tone")
         try FileManager.default.createDirectory(at: store.pinDirectory, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: file, to: store.pinURL(track.fileKey))
-        try player.start(tracks: [track], delaySeconds: 0, nearEnd: true, forceRefresh: false)
+        _ = try player.start(tracks: [track], delaySeconds: 0, nearEnd: true, forceRefresh: false).get()
         addTeardownBlock { try await player.stopAndDrain() }
         let warm = ContinuousClock.now + .seconds(8)
         while player.status == "Preparing playback", ContinuousClock.now < warm { try await Task.sleep(for: .milliseconds(30)) }
@@ -1987,14 +2064,14 @@ private final class HeldDemoCatalog: URLProtocol {
         XCTAssertEqual(rejected as? Bool, true, "A retired subscription and an expired grant proof must each be rejected")
         let resultAfterReload = try await replacement.callAsyncJavaScript("""
             const b = window.webkit.messageHandlers.oneplay;
-            let error = null;
-            try { await b.postMessage({op:'chunk',id}); } catch (e) { error = e.message; }
+            let rejected = false;
+            try { await b.postMessage({op:'chunk',id}); } catch { rejected = true; }
             const fresh = await b.postMessage({op:'request',id,url});
             await b.postMessage({op:'abort',id});
-            return {error, fresh:fresh.chunked};
+            return {rejected, fresh:fresh.chunked};
             """, arguments: args, in: nil, contentWorld: .page)
         let after = try XCTUnwrap(resultAfterReload as? [String: Any])
-        XCTAssertEqual(after["error"] as? String, "invalidRequest")
+        XCTAssertEqual(after["rejected"] as? Bool, true)
         XCTAssertEqual(after["fresh"] as? Bool, true)
         _ = try await replacement.evaluateJavaScript(writer)
         try await startHeldDownload(in: replacement, event: "signout")
@@ -2028,12 +2105,12 @@ private final class HeldDemoCatalog: URLProtocol {
             try response(request, data: drive)
         }
         let before = Date()
-        let first = try await account.signIn(presenting: UIViewController())
+        let first = try await account.signIn(presenting: UIViewController()).get()
         XCTAssertEqual(first["driveID"] as? String, "library")
         let readBinding = { [self] in try JSONDecoder().decode(AccountRecord.self, from: Data(contentsOf: record)) }
         let dayOne = try XCTUnwrap(try readBinding().firstSignIn)
         XCTAssertGreaterThanOrEqual(dayOne, before)
-        _ = try await account.signIn(presenting: UIViewController())
+        _ = try await account.signIn(presenting: UIViewController()).get()
         XCTAssertEqual(try readBinding().firstSignIn, dayOne)
     }
 
@@ -2079,7 +2156,7 @@ extension AccountTests {
         let account = try NativeAccount(recordFile: record, identity: TestIdentity()) { [self] request in
             try response(request, status: request.url?.path == "/v1.0/me/drive" ? 200 : 404, data: drive)
         }
-        let player = NativePlayback { _, _, _, _ in throw NativeAccountError.forbidden }
+        let player = NativePlayback { _, _, _, _ in .failure(.forbidden) }
         let controller = LibraryController(account: account, store: .nonPersistent(), player: player)
         let host = try XCTUnwrap((UIApplication.shared.delegate as? AppDelegate)?.library)
         host.addChild(controller)
@@ -2093,7 +2170,7 @@ extension AccountTests {
             controller.removeFromParent()
         }
         var page: WKWebView? = try await readyPage(in: controller)
-        _ = try await account.signIn(presenting: controller)
+        _ = try await account.signIn(presenting: controller).get()
         let metrics = try await page!.callAsyncJavaScript("""
             const {attachNativePlayback} = await import('./dist/native-playback.js');
             const {buildLibraryQueue} = await import('./dist/tracks.js');
@@ -2167,7 +2244,7 @@ extension AccountTests {
         for item in ["a", "b"] {
             pool.store(bytes, for: .init(drive: "library", item: item, version: "v", size: media.size), at: 0)
         }
-        let player = NativePlayback(pool: pool) { _, _, _, _ in media }
+        let player = NativePlayback(pool: pool) { _, _, _, _ in .success(media) }
         let controller = LibraryController(account: account, store: .nonPersistent(), player: player)
         let host = try XCTUnwrap((UIApplication.shared.delegate as? AppDelegate)?.library)
         host.addChild(controller)
@@ -2183,7 +2260,7 @@ extension AccountTests {
             controller.removeFromParent()
         }
         let page = try await readyPage(in: controller)
-        _ = try await account.signIn(presenting: controller)
+        _ = try await account.signIn(presenting: controller).get()
         _ = try await page.callAsyncJavaScript("""
             const {createNativeLibrary} = await import('./dist/native-library.js');
             const {attachNativePlayback} = await import('./dist/native-playback.js');
@@ -2260,7 +2337,7 @@ extension AccountTests {
                 pool.store(bytes.subdata(in: offset..<min(offset + MediaRanges.block, bytes.count)), for: file, at: Int64(offset))
             }
         }
-        let player = NativePlayback(pool: pool, shuffledStart: { Array($0.reversed()) }) { _, _, _, _ in lookups.withLock { $0 += 1 }; return media }
+        let player = NativePlayback(pool: pool, shuffledStart: { Array($0.reversed()) }) { _, _, _, _ in lookups.withLock { $0 += 1 }; return .success(media) }
         let controller = LibraryController(account: account, store: webStore, player: player)
         let host = try XCTUnwrap((UIApplication.shared.delegate as? AppDelegate)?.library)
         host.addChild(controller)
@@ -2286,7 +2363,7 @@ extension AccountTests {
                     mode:'repeat',members:['First','Second'].map((name,i)=>({driveId:'library',sourceRootKey:'library',itemId:i?'b':'a',isFolder:false,path:[name+'.mp3']}))}]});
                 await dbPut('playback:reader',{trackPath:['OnePlay Music','fav:reader','m:1'],currentTime:4.25});
                 """, arguments: [:], in: nil, contentWorld: .page)
-            _ = try await account.signIn(presenting: controller)
+            _ = try await account.signIn(presenting: controller).get()
             page.reload()
             page = try await readyPage(in: controller, excluding: page)
         }

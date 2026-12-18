@@ -15,7 +15,7 @@ import type { QueueEntry } from './tracks.js';
 import { type FolderPath } from './tree.js';
 import { log, logError, errorDetail } from './logger.js';
 import type { EvidenceState } from './auth.js';
-import { MediaUnavailableError, ProviderHttpError, type BrowserMedia } from './provider.js';
+import type { BrowserMedia } from './provider.js';
 import { type PlaybackMode } from './playback.js';
 import { type TimerDuration } from './settings.js';
 import { cleanMediaSessionTitle } from './media-title.js';
@@ -439,15 +439,19 @@ export class PlaybackUrlEngine {
         const promise = (async (): Promise<string | undefined> => {
             try {
                 // Register the flight before calling the provider, including when it throws synchronously.
-                const { url, expiresAt } = await Promise.resolve().then(() => this.playbackUrl(driveId, itemId));
+                const lookup = await Promise.resolve().then(() => this.playbackUrl(driveId, itemId));
                 if (entry.async?.counter !== counter) return undefined;
+                if (!lookup.ok) {
+                    if (lookup.error === 'unavailable') entry.sync = undefined;
+                    else logError(`getTrackUrl fetch failed: ${lookup.error}`);
+                    return undefined;
+                }
+                const { url, expiresAt } = lookup.value;
                 entry.sync = { expiration: expiresAt ?? Infinity, url };
                 return url;
-            } catch (error) {
+            } catch {
                 if (entry.async?.counter !== counter) return undefined;
-                if (error instanceof MediaUnavailableError) entry.sync = undefined;
-                else if (error instanceof ProviderHttpError) logError(`getTrackUrl fetch failed: ${error.status}`);
-                else logError(`getTrackUrl fetch error: ${errorDetail(error)}`);
+                logError('getTrackUrl: unexpected lookup failure');
                 return undefined;
             } finally {
                 if (entry.async?.counter === counter) entry.async = undefined;

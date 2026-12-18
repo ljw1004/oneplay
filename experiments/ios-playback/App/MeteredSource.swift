@@ -17,17 +17,18 @@ final class MeteredSource: @unchecked Sendable {
         set { ranges.onFirstBlockData = newValue }
     }
 
-    init(_ media: RemoteMP3, number: Int, speculative: Bool, trace: @escaping (String) -> Void) throws {
+    init?(_ media: RemoteMP3, number: Int, speculative: Bool, trace: @escaping (String) -> Void) {
         self.media = media
-        ranges = try MediaRanges(MediaLocation(url: media.initial, etag: media.etag, size: media.bytes),
-                                 speculative: speculative, trace: { trace("range item=\(number) " + $0) })
+        guard let ranges = MediaRanges(MediaLocation(url: media.initial, etag: media.etag, size: media.bytes),
+                                 speculative: speculative, trace: { trace("range item=\(number) " + $0) }) else { return nil }
+        self.ranges = ranges
     }
 
     func cancel() { ranges.cancel() }
     func promote() { ranges.promote() }
     func finishRenewal() throws {
-        try ranges.renewLocation { MediaLocation(url: media.renewed, etag: media.etag, size: media.bytes) }
+        try ranges.renewLocation { .success(MediaLocation(url: media.renewed, etag: media.etag, size: media.bytes)) }.get()
     }
-    func read(_ offset: Int64, _ count: Int) throws -> Data { try ranges.read(offset, count) }
+    func read(_ offset: Int64, _ count: Int) -> PlaybackResult<Data> { ranges.read(offset, count) }
 }
 #endif

@@ -51,18 +51,19 @@ export const log = (message: string): void => impl('info', redactDiagnostics(mes
 /** Log an error message. */
 export const logError = (message: string): void => impl('error', redactDiagnostics(message));
 
-/** Short description of a caught value.
- *  Use for user-facing copy or coarse error classification where compact,
- *  stable text is preferred over stack traces. */
-export const errorMessage = (e: unknown): string =>
-    e instanceof Error ? e.message : String(e);
+/** Diagnostic formatting only. Neither a stack nor a message determines recovery. */
+export function errorMessage(e: unknown): string {
+    const message = (e as {message?: unknown} | null)?.message;
+    return typeof message === 'string' ? message : String(e);
+}
 
-/** WebKit stacks often begin with a frame. Keep the failure itself alongside
- * the stack in both engines so the operation, ID and HTTP status survive. */
-export const errorDetail = (e: unknown): string => {
-    if (!(e instanceof Error) || !e.stack) return errorMessage(e);
-    return e.stack.includes(e.message) ? e.stack : `${e.message}\n${e.stack}`;
-};
+/** WebKit stacks often begin with a frame. Keep the message alongside it. */
+export function errorDetail(e: unknown): string {
+    const message = errorMessage(e);
+    const stack = (e as {stack?: unknown} | null)?.stack;
+    if (typeof stack !== 'string' || !stack) return message;
+    return stack.includes(message) ? stack : `${message}\n${stack}`;
+}
 
 /**
  * Returns a catch handler that logs the caught value and returns a

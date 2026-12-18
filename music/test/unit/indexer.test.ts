@@ -1,8 +1,18 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildIndex, isCurrentIndex, type MusicDriveItem, type MusicData } from '../../src/indexer.js';
+import { buildIndex, isCurrentIndex, type MusicDriveItem, type MusicData, type IndexResult } from '../../src/indexer.js';
 import { type AuthFetch, type AuthFetchOptions } from '../../src/auth.js';
 import { createOneDriveProvider } from '../../src/onedrive-provider.js';
+
+function success(result: IndexResult) {
+    assert(result.ok, JSON.stringify(result.ok ? undefined : result.error));
+    return result.value;
+}
+
+function failure(result: IndexResult) {
+    assert(!result.ok);
+    return result.error;
+}
 
 type Step =
     | 'success'
@@ -81,14 +91,14 @@ function createScriptedAuthFetch(steps: readonly Step[]): { authFetch: AuthFetch
 describe('buildIndex poison-pill retries', () => {
     it('retries on load-family failure and then succeeds', async () => {
         const scripted = createScriptedAuthFetch(['load-fail', 'success', 'success']);
-        const data = await buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary');
+        const data = success(await buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary'));
         assert.equal(data.count, 0);
         assert.equal(scripted.getCallCount(), 3);
     });
 
     it('retries on stack-only load-family failure and then succeeds', async () => {
         const scripted = createScriptedAuthFetch(['stack-only-load-fail', 'success', 'success']);
-        const data = await buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary');
+        const data = success(await buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary'));
         assert.equal(data.count, 0);
         assert.equal(scripted.getCallCount(), 3);
     });
@@ -100,61 +110,32 @@ describe('buildIndex poison-pill retries', () => {
             'success', 'load-fail',
             'success', 'success',
         ]);
-        const data = await buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary');
+        const data = success(await buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary'));
         assert.equal(data.count, 0);
         assert.equal(scripted.getCallCount(), 8);
     });
 
     it('gives up after poison reaches 3 with no intervening success', async () => {
         const scripted = createScriptedAuthFetch(['load-fail', 'load-fail', 'load-fail']);
-        await assert.rejects(
-            buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary'),
-            (e: unknown) => {
-                const msg = e instanceof Error ? e.message : String(e);
-                assert(msg.includes('body unreadable') || msg.includes('Load failed'));
-                return true;
-            },
-        );
+        assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary')).kind, 'unreadable');
         assert.equal(scripted.getCallCount(), 3);
     });
 
     it('retries non-load failures and gives up at poison 3', async () => {
         const scripted = createScriptedAuthFetch(['missing-responses']);
-        await assert.rejects(
-            buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary'),
-            (e: unknown) => {
-                const msg = e instanceof Error ? e.message : String(e);
-                assert(msg.includes('missing responses[]'));
-                return true;
-            },
-        );
+        assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary')).kind, 'invalid');
         assert.equal(scripted.getCallCount(), 3);
     });
 
     it('reports the HTTP failure independently of an unreadable error body', async () => {
         const scripted = createScriptedAuthFetch(['nonok-text-read-fail', 'nonok-text-read-fail', 'nonok-text-read-fail']);
-        await assert.rejects(
-            buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary'),
-            (e: unknown) => {
-                const msg = e instanceof Error ? e.message : String(e);
-                assert(msg.includes('batch POST failed status=500'));
-                return true;
-            },
-        );
+        assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary')).kind, 'http');
         assert.equal(scripted.getCallCount(), 3);
     });
 
     it('retries invalid json failures and gives up at poison 3', async () => {
         const scripted = createScriptedAuthFetch(['invalid-json']);
-        await assert.rejects(
-            buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary'),
-            (e: unknown) => {
-                const msg = e instanceof Error ? e.message : String(e);
-                assert(msg.includes('invalid JSON'));
-                assert(!msg.includes('not json'));
-                return true;
-            },
-        );
+        assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, scripted.authFetch, 'drive', 'primary')).kind, 'invalid');
         assert.equal(scripted.getCallCount(), 3);
     });
 });
@@ -205,7 +186,7 @@ it('uses build 251 root and flattened subtree paths and writes identical UTF-8/b
                 return { id: r.id, status: 200 };
             }) });
         };
-        const result = await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', namespace);
+        const result = success(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', namespace));
         assert.equal(result.schemaVersion, 1);
         assert.equal(result.count, 1);
         assert.deepEqual(listings.sort(), Object.keys(children).sort());
@@ -239,7 +220,7 @@ it('opens an existing build 251 root without visiting descendants or rewriting t
         follows++;
         return Response.json(cached);
     });
-    const result = await provider.buildAndCacheIndex(ROOT_DRIVE_ITEM, () => {}, 'drive');
+    const result = success(await provider.buildAndCacheIndex(ROOT_DRIVE_ITEM, () => {}, 'drive'));
     assert.deepEqual(result, cached);
     assert.equal(batches, 1);
     assert.equal(follows, 1);
@@ -263,8 +244,8 @@ it('invalid, unavailable, and malformed optional caches do not block a complete 
             return Response.json({ responses: requests.map(({ id }: { id: string }) => id.startsWith('cache-')
                 ? { id, ...cache } : { id, status: 200, body: { value: [{ name: 'track.mp3', id: 'track', file: {}, size: 1 }] } }) });
         };
-        const index = await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary',
-            async () => new Response('sig=private', { headers: { 'Content-Type': 'application/json' } }));
+        const index = success(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary',
+            async () => new Response('sig=private', { headers: { 'Content-Type': 'application/json' } })));
         assert.equal(calls, 2);
         assert.equal(index.count, 1);
         assert.equal(index.folder.children['track.mp3'].id, 'track');
@@ -282,7 +263,7 @@ it('bounds sustained envelope and subrequest throttling without enabling unbound
                 ? new Response(null, { status: 503, headers: { 'Retry-After': '0' } })
                 : Response.json({ responses: [{ id: 'children-root-folder', status: 429, headers: { 'Retry-After': '0' } }] });
         };
-        await assert.rejects(buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary'), /still throttled/);
+        assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary')).kind, 'throttled');
         assert.equal(attempts, 3);
     }
 });
@@ -304,8 +285,7 @@ it('cancels both throttle backoff and an outstanding credential-free cache follo
             signal.addEventListener('abort', () => reject(signal.reason), { once: true });
             cancel.abort();
         });
-        await assert.rejects(buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', follow, cancel.signal),
-            { name: 'AbortError' });
+        assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', follow, cancel.signal)).kind, 'cancelled');
         assert.equal(calls, 1);
     }
 });
@@ -327,7 +307,194 @@ it('drains a dispatched cache write through its response body before disconnect 
         };
         return response;
     };
-    await assert.rejects(buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', undefined, cancel.signal),
-        { name: 'AbortError' });
+    assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', undefined, cancel.signal)).kind, 'cancelled');
     assert(bodyRead);
+});
+
+/** Allow either ordering of the lifecycle and transport callbacks without sleeping. */
+class TestVisibility extends EventTarget {
+    hidden = false;
+    setHidden(hidden: boolean): void {
+        this.hidden = hidden;
+        this.dispatchEvent(new Event('visibilitychange'));
+    }
+}
+
+it('replays only an interrupted mixed batch, once per hide, with fresh deadlines', async () => {
+    const view = new TestVisibility();
+    const bodies: string[] = [];
+    const signals = new Set<AbortSignal>();
+    const fetch: AuthFetch = async (_url, _retry, options) => {
+        const body = String(options?.body);
+        bodies.push(body);
+        signals.add(options!.signal!);
+        const response = buildSuccessBatchResponse(options);
+        if (bodies.length === 1) {
+            // Nine starts fill the second batch. Their writes share the third with the last folder.
+            const page = await response.json();
+            page.responses[0].body.value = Array.from({length: 10}, (_, i) => ({
+                id: String(i), name: String(i), size: 0, folder: {},
+            }));
+            return Response.json(page);
+        }
+        if (bodies.length === 3) {
+            response.text = async () => {
+                view.setHidden(true);
+                view.setHidden(false);
+                throw new TypeError('stream interrupted after headers');
+            };
+        }
+        if (bodies.length === 5) {
+            view.setHidden(true);
+            view.setHidden(false);
+            response.text = async () => { throw new DOMException('Stream aborted', 'AbortError'); };
+        }
+        if (bodies.length === 4) {
+            view.setHidden(true);
+            setImmediate(() => view.setHidden(false));
+            return new Response(null, {status: 504});
+        }
+        return response;
+    };
+    const data = success(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', undefined, undefined, view));
+    assert.equal(Object.keys(data.folder.children).length, 10);
+    assert.equal(bodies.length, 8);
+    assert.equal(signals.size, bodies.length);
+    assert.match(bodies[2], /write-/);
+    assert.match(bodies[2], /children-9/);
+    assert.equal(bodies[2], bodies[3]);
+    assert.equal(bodies[2], bodies[4]);
+    assert.equal(bodies[2], bodies[5]);
+});
+
+it('accepts hidden success, retries synthetic network loss on wake and never reuses an old hide', async () => {
+    for (const status of [503, 504]) {
+        const view = new TestVisibility();
+        view.setHidden(true);
+        let calls = 0;
+        const fetch: AuthFetch = async (_url, _retry, options) => {
+            calls++;
+            if (calls === 1) return buildSuccessBatchResponse(options);
+            if (calls === 2) {
+                setImmediate(() => view.setHidden(false));
+                return new Response(null, { status, statusText: 'unrelated', headers: {'Retry-After': '0'} });
+            }
+            assert(!view.hidden);
+            return new Response(null, {status: 504});
+        };
+        assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', undefined, undefined, view)).kind, 'http');
+        assert.equal(calls, 5); // One wake replay, then three foreground failures.
+    }
+});
+
+it('disconnect cancels a hidden retry without waiting for wake or dispatching another write', async () => {
+    const view = new TestVisibility();
+    const cancel = new AbortController();
+    let calls = 0;
+    const fetch: AuthFetch = async (_url, _retry, options) => {
+        if (++calls === 1) return buildSuccessBatchResponse(options);
+        view.setHidden(true);
+        setImmediate(() => cancel.abort());
+        return new Response(null, {status: 504});
+    };
+    assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', undefined, cancel.signal, view)).kind, 'cancelled');
+    view.setHidden(false);
+    assert.equal(calls, 2);
+});
+
+it('a hidden document still honors real server throttling, access errors and invalid JSON', async () => {
+    for (const status of [503, 403, 200]) {
+        const view = new TestVisibility();
+        view.setHidden(true);
+        let calls = 0;
+        const fetch: AuthFetch = async () => {
+            calls++;
+            if (status === 503) setImmediate(() => view.setHidden(false));
+            return new Response('invalid', { status, headers: { 'Retry-After': '0' } });
+        };
+        assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', undefined, undefined, view)).kind,
+            status === 503 ? 'throttled' : status === 403 ? 'http' : 'invalid');
+        assert.equal(calls, 3);
+    }
+});
+
+it('a lock during server backoff cannot excuse a later foreground timeout', async () => {
+    const view = new TestVisibility();
+    let calls = 0;
+    const fetch: AuthFetch = async () => {
+        if (++calls === 1) {
+            // The response resolves before these timer events. The zero-second
+            // Retry-After resumes the same logical request on the next timer.
+            setTimeout(() => { view.setHidden(true); view.setHidden(false); }, 0);
+            return new Response(null, { status: 429, headers: { 'Retry-After': '0' } });
+        }
+        return new Response(null, {status: 504});
+    };
+    assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', undefined, undefined, view)).kind, 'http');
+    assert.equal(calls, 4);
+});
+
+it('replays an expired deadline only for an interrupted exchange in either wake order', async t => {
+    const original = AbortSignal.timeout;
+    for (const wakeFirst of [true, false]) {
+        const view = new TestVisibility();
+        const expired = new AbortController();
+        let issued = 0;
+        t.mock.method(AbortSignal, 'timeout', (ms: number) => ++issued === 1 ? expired.signal : original(ms));
+        let calls = 0;
+        const fetch: AuthFetch = async (_url, _retry, options) => {
+            if (++calls === 1) {
+                view.setHidden(true);
+                if (wakeFirst) view.setHidden(false);
+                expired.abort(new Error('not the word timeout'));
+                if (!wakeFirst) setImmediate(() => view.setHidden(false));
+                throw new Error('wrongAccount');
+            }
+            assert(!view.hidden);
+            return buildSuccessBatchResponse(options);
+        };
+        success(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', undefined, undefined, view));
+        assert.equal(calls, 3);
+    }
+});
+
+it('deadline during ordinary backoff stops immediately even if visibility changed', async t => {
+    const deadline = new AbortController();
+    t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+    const view = new TestVisibility();
+    let calls = 0;
+    const fetch: AuthFetch = async () => {
+        calls++;
+        setImmediate(() => { view.setHidden(true); deadline.abort(); });
+        return new Response(null, {status: 503});
+    };
+    assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', undefined, undefined, view)).kind, 'deadline');
+    assert.equal(calls, 1);
+});
+
+it('nested interrupted 503 honors backoff and the three-exchange limit', async t => {
+    const view = new TestVisibility();
+    const delays: number[] = [];
+    t.mock.method(globalThis, 'setTimeout', (fn: () => void, ms: number) => {
+        delays.push(ms);
+        return setImmediate(fn);
+    });
+    let calls = 0;
+    const fetch: AuthFetch = async () => {
+        calls++;
+        view.setHidden(true);
+        setImmediate(() => view.setHidden(false));
+        return Response.json({responses: [{id: 'children-root-folder', status: 503, headers: {'Retry-After': '4'}}]});
+    };
+    assert.equal(failure(await buildIndex(ROOT_DRIVE_ITEM, () => {}, fetch, 'drive', 'primary', undefined, undefined, view)).kind, 'throttled');
+    assert.deepEqual(delays, [4000, 4000]);
+    assert.equal(calls, 3);
+});
+
+it('rejects missing, duplicate, unknown or malformed required listings as invalid data', async () => {
+    const item = {id: 'children-root-folder', status: 200, body: {value: []}};
+    for (const responses of [[], [item, item], [item, {...item, id: 'unknown'}], [{...item, body: {}}], [{...item, body: {value: [null]}}]]) {
+        const result = await buildIndex(ROOT_DRIVE_ITEM, () => {}, async () => Response.json({responses}), 'drive', 'primary');
+        assert.equal(failure(result).kind, 'invalid');
+    }
 });

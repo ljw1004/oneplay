@@ -23,6 +23,8 @@ We are working on the music app, unless otherwise stated.
 
 ## Codebase style and guidelines
 
+**Expected failures are data.** Return typed outcomes for decisions, using TypeScript `Result<T, E>`, Swift `Result`, HTTP status or another explicit contract. Treat OnePlay exceptions and telemetry as opaque diagnostics. Never branch on an exception type, name, message, stack or diagnostic text from our own code. This includes both ends of the native bridge. Interpret foreign failures once at their boundary, preferring structured codes and caller signals. Use foreign text only if it is the best evidence available. See [M26](music/ai/PLAN-M26-results.md).
+
 Coding style: All code must also be clean, documented and minimal. That means:
 - Keep It Simple Stupid (KISS) by reducing the "Concept Count". That means, strive for fewer
   functions or methods, fewer helpers. If a helper is only called by a single callsite,

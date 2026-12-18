@@ -30,7 +30,7 @@ import { type MusicFolder, type AccountInfo } from '../../src/indexer.js';
 // ---------------------------------------------------------------------------
 
 const sinkDeps = {
-    documents: { async read() { return null; }, async write() {} },
+    documents: { async read() { return {ok: true, value: null}; }, async write() { return {ok: true, value: undefined}; } },
     dbGet() { throw new Error('unexpected dbGet in unit test'); },
     dbPut() { return Promise.resolve(); },
 } satisfies FavoritesDeps;
@@ -685,6 +685,7 @@ describe('playlist edit acknowledgment', () => {
             dbPut: async (_, data) => { writes.push(data as FavoritesData); },
             documents: { ...sinkDeps.documents, async write(_, text) {
                 uploads.push(JSON.parse(text) as FavoritesData);
+                return {ok: true, value: undefined};
             } },
         }, () => {});
         const a = itemRef(['A'], 'A', false);
@@ -801,13 +802,14 @@ describe('physical folder pins', () => {
             async dbPut(_, value) { disk = structuredClone(value); },
             documents: {
                 async read() {
-                    if (!online) throw new Error('offline');
-                    return cloud ? JSON.stringify(cloud) : null;
+                    if (!online) return {ok: false, error: 503};
+                    return {ok: true, value: cloud ? structuredClone(cloud) : null};
                 },
                 async write(_, text) {
                     puts++;
-                    if (!online) throw new Error('offline');
+                    if (!online) return {ok: false, error: 503};
                     cloud = JSON.parse(text);
+                    return {ok: true, value: undefined};
                 },
             },
         };
@@ -842,7 +844,7 @@ describe('physical folder pins', () => {
         const entered = new Promise<void>(resolve => { started = resolve; });
         const wait = new Promise<void>(resolve => { admit = resolve; });
         const favs = createFavorites({ ...sinkDeps,
-            documents: { ...sinkDeps.documents, read: async () => JSON.stringify(remote) },
+            documents: { ...sinkDeps.documents, read: async () => ({ok: true, value: structuredClone(remote)}) },
             dbPut: async () => {
                 if (hold) { hold = false; started(); await wait; }
                 if (diskFull) throw new Error('disk full');
@@ -883,9 +885,9 @@ describe('physical folder pins', () => {
         const row = playlist('p', 'Album', [itemRef(['song'], 'song', false)]);
         const events: string[] = [];
         const favs = createFavorites({...sinkDeps,
-            documents: { ...sinkDeps.documents, read: async () => JSON.stringify({
+            documents: { ...sinkDeps.documents, read: async () => ({ok: true, value: {
                 updatedAt: Date.now() + 10_000, favorites: [{...row, mode: 'repeat'}], folderPins: [],
-            }) },
+            }}) },
             fenceQueueEdit: async () => { events.push('queue'); },
         }, origin => { events.push(origin ?? 'add'); });
         await favs.add(row);
@@ -903,9 +905,9 @@ describe('physical folder pins', () => {
         const current = {type:'share' as const, key:'share:s',name:'Library',driveId:DRIVE_ID,connectionId:'new',
             reindexing:false,folder:{id:'root',children:{Album:{id:'album',children:{}}}}};
         const roots: RootsMap = new Map([['share:s',current]]);
-        await assert.rejects(favs.setFolderPinned(selected,true,roots), /folder has changed/);
+        assert.equal(await favs.setFolderPinned(selected,true,roots), false);
         roots.set('share:s',{...current,connectionId:'old',folder:{id:'root',children:{Album:{id:'replacement',children:{}}}}});
-        await assert.rejects(favs.setFolderPinned(selected,true,roots), /folder has changed/);
+        assert.equal(await favs.setFolderPinned(selected,true,roots), false);
         assert.deepEqual(favs.getFolderPins(), []);
     });
 
@@ -917,6 +919,7 @@ describe('physical folder pins', () => {
             dbPut: async () => { if (full) throw new Error('disk full'); },
             documents: { ...sinkDeps.documents, async write(_, text) {
                 uploads.push(JSON.parse(text));
+                return {ok: true, value: undefined};
             } },
         }, () => {});
         await favs.add(persisted);
@@ -937,6 +940,7 @@ describe('physical folder pins', () => {
             dbPut: async () => { if (diskFull) throw new Error('full'); },
             documents: { ...sinkDeps.documents, async write(_, text) {
                 uploads.push(JSON.parse(text));
+                return {ok: true, value: undefined};
             } },
         }, () => {});
         await assert.rejects(favs.setFolderPinned(pin(['Books'], 'books'), true), /full/);

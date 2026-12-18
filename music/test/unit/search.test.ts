@@ -26,7 +26,7 @@ const MAIN_DRIVE = 'drive-main';
 const SHARE_DRIVE = 'drive-share';
 
 const sinkDeps: FavoritesDeps = {
-    documents: { async read() { return null; }, async write() {} },
+    documents: { async read() { return {ok: true, value: null}; }, async write() { return {ok: true, value: undefined}; } },
     dbGet() { throw new Error('unexpected dbGet'); },
     dbPut() { return Promise.resolve(); },
 };

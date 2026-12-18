@@ -11,6 +11,7 @@ import { logCatch } from './logger.js';
 import { type EvidenceState } from './auth.js';
 import { type IndexProgress } from './indexer.js';
 import type { RemoveImpact } from './shares.js';
+import type { Result } from './provider.js';
 import { showModal, addModalActions } from './modal.js';
 
 export type TimerDuration = '15m' | '30m' | '45m' | '60m' | 'end-of-track';
@@ -28,6 +29,8 @@ export interface SettingsShareIndexRow {
     readonly id: string;
     readonly label: string;
     readonly progress?: IndexProgress;
+    readonly updating?: boolean;
+    readonly pending?: boolean;
 }
 
 export interface SettingsIndexFailure {
@@ -50,7 +53,7 @@ interface OpenOptions {
     readonly onSignOut: () => Promise<void> | void;
     readonly onReconnect: () => Promise<void> | void;
     readonly onRefreshNow: () => Promise<void> | void;
-    readonly onAddShare: (url: string, signal?: AbortSignal) => Promise<void> | void;
+    readonly onAddShare: (url: string, signal: AbortSignal) => Promise<Result<void, string>>;
     readonly onRenameShare: (id: string, nextName: string) => Promise<void> | void;
     readonly onRemoveShare: (id: string) => Promise<void> | void;
     readonly onTimerChange: (next: TimerDuration) => void;
@@ -63,6 +66,8 @@ interface OpenOptions {
 
 interface IndexStatus {
     readonly checkingForUpdates: boolean;
+    readonly indexesCurrent?: boolean;
+    readonly primaryPending?: boolean;
     readonly indexProgress: IndexProgress | undefined;
     readonly shareRows?: readonly SettingsShareIndexRow[];
     readonly lastIndexUpdatedAt: number | undefined;
@@ -160,7 +165,7 @@ export function createSettings(container: HTMLElement): SettingsView {
     const renderIndexSection = (): void => {
         if (!indexLinesEl || !refreshButton) return;
         const checkingForUpdates = indexStatus.checkingForUpdates;
-        const hasShareBuild = (indexStatus.shareRows ?? []).some((row) => row.progress !== undefined);
+        const hasShareBuild = (indexStatus.shareRows ?? []).some((row) => row.updating || row.progress !== undefined);
         const indexingActive = checkingForUpdates || indexStatus.indexProgress !== undefined || hasShareBuild;
 
         indexLinesEl.replaceChildren();
@@ -173,7 +178,10 @@ export function createSettings(container: HTMLElement): SettingsView {
         }
         if (!checkingForUpdates) {
             for (const share of indexStatus.shareRows ?? []) {
-                if (!share.progress) continue;
+                if (!share.progress) {
+                    if (share.updating) appendSpinnerLine(indexLinesEl, `Updating ${share.label}…`);
+                    continue;
+                }
                 const pct = Math.round(share.progress.fraction * 100);
                 const msg = share.progress.message ? ` ${share.progress.message}` : '';
                 appendSpinnerLine(indexLinesEl, `${share.label}: ${pct}%${msg}`);
@@ -181,6 +189,14 @@ export function createSettings(container: HTMLElement): SettingsView {
         }
 
         if (!indexingActive) {
+            const pending = (indexStatus.shareRows ?? []).filter(row => row.pending).map(row => row.label);
+            if (indexStatus.primaryPending) pending.unshift('OneDrive');
+            for (const label of pending) {
+                const row = document.createElement('div');
+                row.className = 'settings-index-line-row';
+                row.textContent = `${label} update pending`;
+                indexLinesEl.appendChild(row);
+            }
             const line = document.createElement('div');
             line.className = 'settings-index-line-row';
             if (indexStatus.latestFailure) {
@@ -188,7 +204,8 @@ export function createSettings(container: HTMLElement): SettingsView {
                 const shownMessage = formatFailureMessageForDisplay(indexStatus.latestFailure.message);
                 line.textContent = `Last refresh failed: [${indexStatus.latestFailure.label}] ${shownMessage}`;
             } else {
-                line.textContent = `${formatLastUpdated(indexStatus.lastIndexUpdatedAt)} \u2713`;
+                line.textContent = formatLastUpdated(indexStatus.lastIndexUpdatedAt)
+                    + (indexStatus.indexesCurrent ? ' ✓' : '');
             }
             indexLinesEl.appendChild(line);
         }
@@ -399,7 +416,7 @@ export function createSettings(container: HTMLElement): SettingsView {
                 addShareIcon.textContent = '+';
                 addShareBtn.append(addShareName, addShareIcon);
                 addShareBtn.addEventListener('click', () => {
-                    showModal('Add share URL', (modal, close) => {
+                    showModal('Add share URL', (modal, close, signal) => {
                         const p = document.createElement('p');
                         p.textContent = 'Other people can use their OneDrive app to share their music folders with you. Have them message you the URL, and paste it here.';
                         modal.appendChild(p);
@@ -425,9 +442,7 @@ export function createSettings(container: HTMLElement): SettingsView {
                         inputWrap.append(input, clearBtn);
                         modal.appendChild(inputWrap);
                         renderClearButton();
-                        addModalActions(modal, close, 'Add', async (signal) => {
-                            await initial.onAddShare(input.value, signal);
-                        });
+                        addModalActions(modal, close, 'Add', () => initial.onAddShare(input.value, signal));
                         input.focus();
                     }, undefined, { topBiased: true });
                 });

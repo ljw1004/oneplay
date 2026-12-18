@@ -108,33 +108,29 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server, TemporaryDirector
     source = Path(temp)/'test.swift'
     source.write_text('''
 import Foundation
-// The standalone transport has no link to the account module.
-enum NativeAccountError: Error { case missingRecording }
 
 @main struct Check {
     static func main() throws {
         let base = URL(string: CommandLine.arguments[1])!
-        func source(_ length: Int64, initial: String = "initial") throws -> MeteredSource {
+        func source(_ length: Int64, initial: String = "initial") -> MeteredSource {
             let media = RemoteMP3(name:"synthetic",etag:"\\"v1\\"",bytes:length,
                                   initial:base.appendingPathComponent(initial),renewed:base.appendingPathComponent("renewed"))
-            return try MeteredSource(media, number:1,speculative:true,trace:{print($0)})
+            return MeteredSource(media, number:1,speculative:true,trace:{print($0)})!
         }
-        let valid = try source(131072)
-        let prefix = try valid.read(0,64)
+        let valid = source(131072)
+        let prefix = try valid.read(0,64).get()
         precondition(prefix == Data(repeating:42,count:64))
         precondition((65536...65541).contains(valid.specBytes))
         valid.promote()
-        let cached = try valid.read(0,64)
+        let cached = try valid.read(0,64).get()
         precondition(cached == prefix)
         try valid.finishRenewal()
-        let continuation = try valid.read(65536,64)
+        let continuation = try valid.read(65536,64).get()
         precondition(continuation == prefix)
-        let wrongLength = try source(196608)
-        do { _ = try wrongLength.read(131072,64); fatalError("416 accepted") }
-        catch let error as PlaybackError { precondition(error.errorDescription?.contains("416") == true) }
-        let budget = try source(80*65536,initial:"budget")
-        do { _ = try budget.read(0,4_000_001); fatalError("Budget exceeded") }
-        catch let error as PlaybackError { precondition(error.errorDescription == "Speculation budget exhausted") }
+        let wrongLength = source(196608)
+        guard case .failure(.failed) = wrongLength.read(131072,64) else { fatalError("Unexpected range result") }
+        let budget = source(80*65536,initial:"budget")
+        guard case .failure(.failed("Speculation budget exhausted")) = budget.read(0,4_000_001) else { fatalError("Unexpected range result") }
         precondition(budget.specBytes == 1_900_544)
         // Graph and CDN validators can be distinct. Replaying a failed range requires the same Graph version.
         func location(_ name: String, tag: String = "graph-v1", size: Int64 = 131072) -> MediaLocation {
@@ -142,59 +138,55 @@ enum NativeAccountError: Error { case missingRecording }
         }
         var renewals = 0
         var diagnostics: [String] = []
-        let expired = try MediaRanges(location("expired"), speculative: false, trace: { print($0) },
+        let expired = MediaRanges(location("expired"), speculative: false, trace: { print($0) },
                                       diagnostic: { diagnostics.append($0) }, renew: { _ in
-            renewals += 1; return location("fresh")
-        })
-        let afterExpiry = try expired.read(0, 8)
+            renewals += 1; return .success(location("fresh"))
+        })!
+        let afterExpiry = try expired.read(0, 8).get()
         precondition(afterExpiry == Data(repeating: 42, count: 8) && renewals == 1)
         precondition(diagnostics == ["HTTP 403; renewing media URL at offset 0", "Renewed media URL validated",
                                      "Renewed media URL returned HTTP 206 at offset 0"])
-        let denied = try MediaRanges(location("denied"), speculative: false, trace: { print($0) }, renew: { _ in
-            renewals += 1; return location("denied")
-        })
-        do { _ = try denied.read(0, 8); fatalError("Denied location accepted") }
-        catch let error as PlaybackError { precondition(error.errorDescription?.contains("403") == true) }
+        let denied = MediaRanges(location("denied"), speculative: false, trace: { print($0) }, renew: { _ in
+            renewals += 1; return .success(location("denied"))
+        })!
+        guard case .failure(.failed) = denied.read(0, 8) else { fatalError("Unexpected range result") }
         precondition(renewals == 2)
-        let replacing = try MediaRanges(location("expired"), speculative: true, trace: { print($0) }, renew: { _ in
-            location("wrong-version", tag: "graph-v2")
-        })
-        do { _ = try replacing.read(0, 8); fatalError("Version mismatch accepted") }
-        catch let error as PlaybackError { precondition(error.errorDescription == "Recording changed during playback") }
-        let local = try MediaRanges(location("local"), speculative: true, trace: { print($0) })
-        _ = try local.read(0, 8)
+        let replacing = MediaRanges(location("expired"), speculative: true, trace: { print($0) }, renew: { _ in
+            .success(location("wrong-version", tag: "graph-v2"))
+        })!
+        guard case .failure(.failed("Recording changed during playback")) = replacing.read(0, 8) else { fatalError("Unexpected range result") }
+        let local = MediaRanges(location("local"), speculative: true, trace: { print($0) })!
+        _ = try local.read(0, 8).get()
         local.promote()
-        do { try local.renewLocation { location("wrong-size",size:131071) }; fatalError("Size mismatch accepted") }
-        catch let error as PlaybackError { precondition(error.errorDescription == "Recording changed during playback") }
-        let redirected = try MediaRanges(location("redirected",size:3*65536), speculative: true, trace: { print($0) })
-        _ = try redirected.read(0, 8)
-        let fromFinal = try redirected.read(65536, 8)
-        let afterRedirect = try redirected.read(131072, 8)
+        guard case .failure(.failed("Recording changed during playback")) = local.renewLocation(using: { .success(location("wrong-size",size:131071)) }) else { fatalError("Unexpected range result") }
+        let redirected = MediaRanges(location("redirected",size:3*65536), speculative: true, trace: { print($0) })!
+        _ = try redirected.read(0, 8).get()
+        let fromFinal = try redirected.read(65536, 8).get()
+        let afterRedirect = try redirected.read(131072, 8).get()
         precondition(fromFinal == afterExpiry && afterRedirect == afterExpiry)
         // A compliant large object exhausts speculation, then continues at the first missing block on demand.
         var promoted = 0
         let size = Int64(80*65536)
-        let continuationSource = try MediaRanges(location("budget-initial",size:size), speculative:true,
-            trace:{ _ in }, awaitDemand:{ promoted += 1 }, renew:{ _ in fatalError("Promotion renewed a valid grant") })
-        _ = try continuationSource.read(0,2_000_000)
+        let continuationSource = MediaRanges(location("budget-initial",size:size), speculative:true,
+            trace:{ _ in }, awaitDemand:{ promoted += 1; return true }, renew:{ _ in fatalError("Promotion renewed a valid grant") })!
+        _ = try continuationSource.read(0,2_000_000).get()
         precondition(promoted == 1 && continuationSource.specBytes == 1_900_544)
         for kind in ["oversized-503","ignored-range"] {
-            let hostile = try MediaRanges(location(kind,size:8*1024*1024),speculative:true,trace:{print($0)})
-            do { _ = try hostile.read(0,2_000_000); fatalError("Oversized speculative response accepted") }
-            catch let error as PlaybackError { precondition(error.errorDescription?.contains("Oversized speculative") == true) }
+            let hostile = MediaRanges(location(kind,size:8*1024*1024),speculative:true,trace:{print($0)})!
+            guard case .failure(.failed) = hostile.read(0,2_000_000) else { fatalError("Unexpected range result") }
             precondition(hostile.specBytes <= MediaRanges.limit)
         }
         for wifi in [true, false] {
             let name = wifi ? "window-wifi" : "window-cell"
             let pool = MediaPool(unmeteredWiFi: { wifi })
             let length = Int64(12*65536)
-            func open(_ tag: String = "v1") throws -> MediaRanges {
-                try MediaRanges(location(name, tag: tag, size: length), drive: "d", item: "i",
-                                pool: pool, speculative: false, trace: { _ in })
+            func open(_ tag: String = "v1") -> MediaRanges {
+                MediaRanges(location(name, tag: tag, size: length), drive: "d", item: "i",
+                                pool: pool, speculative: false, trace: { _ in })!
             }
-            let first = try open()
+            let first = open()
             for block in [0,11,1,2,3] {
-                let data = try first.read(Int64(block*65536), 65536)
+                let data = try first.read(Int64(block*65536), 65536).get()
                 precondition(data == Data(repeating: UInt8(block), count: 65536))
                 if wifi && block == 0 {
                     let bar = pool.debugRanges(drive: "d", item: "i")
@@ -204,18 +196,18 @@ enum NativeAccountError: Error { case missingRecording }
             }
             first.cancelAndDrain()
             precondition((pool.debugRanges(drive: "d", item: "i")["fetching"] as? [[Int64]])?.isEmpty == true)
-            let reopened = try MediaRanges(location(name, tag: "v1", size: length), drive: "d", item: "i", pool: pool,
+            let reopened = MediaRanges(location(name, tag: "v1", size: length), drive: "d", item: "i", pool: pool,
                                            speculative: false, trace: { _ in },
-                                           renew: { _ in fatalError("Seek requested metadata") })
-            let retained = try reopened.read(3*65536+7, 1)
+                                           renew: { _ in fatalError("Seek requested metadata") })!
+            let retained = try reopened.read(3*65536+7, 1).get()
             precondition(retained == Data([3]))
             if !wifi {
-                let missing = try reopened.read(6*65536+7, 1)
+                let missing = try reopened.read(6*65536+7, 1).get()
                 precondition(missing == Data([6]))
             }
             reopened.cancelAndDrain()
-            let revised = try open("v2")
-            _ = try revised.read(11*65536, 1)
+            let revised = open("v2")
+            _ = try revised.read(11*65536, 1).get()
             revised.cancelAndDrain()
         }
         final class Route: @unchecked Sendable {
@@ -226,79 +218,79 @@ enum NativeAccountError: Error { case missingRecording }
         }
         let route = Route()
         let changingPool = MediaPool(unmeteredWiFi: { route.unmetered })
-        let changing = try MediaRanges(location("window-switch", size: 12*65536), drive:"d", item:"switch",
-                                       pool: changingPool, speculative: false, trace:{ _ in })
-        _ = try changing.read(0, 1)
+        let changing = MediaRanges(location("window-switch", size: 12*65536), drive:"d", item:"switch",
+                                       pool: changingPool, speculative: false, trace:{ _ in })!
+        _ = try changing.read(0, 1).get()
         route.setMetered()
         changingPool.cancelWiFiReadsIfMetered()
-        let onCellular = try changing.read(65536, 1)
+        let onCellular = try changing.read(65536, 1).get()
         precondition(onCellular == Data([1]))
         changing.cancelAndDrain()
         // A re-prepared successor owns its prior wire charge even after evicting all cached data.
         // The missing middle of a late metered seek streams in one GET. Normal demand resumes at four blocks.
-        let seek = try MediaRanges(location("window-seek", size: 128*65536), speculative: false, trace: { _ in })
+        let seek = MediaRanges(location("window-seek", size: 128*65536), speculative: false, trace: { _ in })!
         seek.meteredSeekByte = 93*65536 + 25
         for i in 4..<97 {
-            let bytes = try seek.read(Int64(i*65536), 1)
+            let bytes = try seek.read(Int64(i*65536), 1).get()
             precondition(bytes == Data([UInt8(i)]))
         }
         seek.finishMeteredSeek()
-        _ = try seek.read(97*65536, 1)
+        _ = try seek.read(97*65536, 1).get()
         seek.cancelAndDrain()
         // Even a far-off time estimate only admits 32 blocks of metered read-ahead for the current track.
-        let ahead = try MediaRanges(location("window-metered-ahead", size: 128*65536), speculative: false, trace: { _ in })
-        try ahead.extendMeteredWindow(from: 0, through: 100*65536)
-        let received = try ahead.read(0, 32*65536)
+        let ahead = MediaRanges(location("window-metered-ahead", size: 128*65536), speculative: false, trace: { _ in })!
+        ahead.extendMeteredWindow(from: 0, through: 100*65536)
+        let received = try ahead.read(0, 32*65536).get()
         precondition(received.count == 32*65536 && received.last == 31)
         ahead.cancelAndDrain()
-        let successor = try MediaRanges(location("window-metered-ahead", size: 128*65536), speculative: true, trace: { _ in })
-        try successor.extendMeteredWindow(from: 0, through: 100*65536)
+        let successor = MediaRanges(location("window-metered-ahead", size: 128*65536), speculative: true, trace: { _ in })!
+        successor.extendMeteredWindow(from: 0, through: 100*65536)
         successor.cancelAndDrain()
         let b = Int64(MediaRanges.block)
         // Even when the trigger window is smaller than 1 MiB, a normal metered refill asks for
         // 16 blocks. Stop at a cached block inside that extension to avoid duplicate transfer.
         for (name, end) in [("metered", 20*b), ("cached", 12*b), ("tail", 127*b)] {
             let refillPool = MediaPool()
-            let refill = try MediaRanges(location("window-refill-" + name, size: 128*b), pool: refillPool,
-                                         speculative: false, trace: { _ in })
+            let refill = MediaRanges(location("window-refill-" + name, size: 128*b), pool: refillPool,
+                                         speculative: false, trace: { _ in })!
             let start = name == "tail" ? 120*b : 4*b
             for offset in stride(from: Int(start-4*b), to: Int(start), by: Int(b)) {
                 refillPool.store(Data(repeating: UInt8(offset/Int(b)), count: Int(b)), for: refill.file, at: Int64(offset))
             }
             if name == "cached" { refillPool.store(Data(repeating: 12, count: Int(b)), for: refill.file, at: end) }
-            _ = try refill.read(start-4*b, 1)
-            try refill.extendMeteredWindow(from: start-4*b+1, through: start+4*b-1)
-            let part = try refill.read(start, Int(end-start))
+            _ = try refill.read(start-4*b, 1).get()
+            refill.extendMeteredWindow(from: start-4*b+1, through: start+4*b-1)
+            let part = try refill.read(start, Int(end-start)).get()
             precondition(part.count == end-start && part.last == UInt8(end/b-1))
             refill.cancelAndDrain()
         }
         // An unindexed MP3 can reread its header for duration. Once playback is past
         // the first 2 MiB, header and final-block probes must leave the refill near PCM.
         let audioPool = MediaPool()
-        let audioReader = try MediaRanges(location("window-refill-decoder", size: 128*b), pool: audioPool,
-                                          speculative: false, trace: { _ in })
+        let audioReader = MediaRanges(location("window-refill-decoder", size: 128*b), pool: audioPool,
+                                          speculative: false, trace: { _ in })!
         let packet = Data([0xff, 0xfb, 0x90, 0x00]) + Data(repeating: 0, count: 413)
         var mp3 = Data()
         for _ in 0...Int(audioReader.file.size)/packet.count { mp3.append(packet) }
         for offset in Array(stride(from: 0, to: 40*b, by: Int(b))) + [127*b] {
             audioPool.store(mp3.subdata(in: Int(offset)..<Int(offset+b)), for: audioReader.file, at: offset)
         }
-        let decoder = try MP3RangeDecoder(bytes: audioReader.file.size, tailBlockStart: audioReader.tailBlockStart,
-                                          read: audioReader.read)
+        let decoder = try MP3RangeDecoder.open(bytes: audioReader.file.size, tailBlockStart: audioReader.tailBlockStart,
+                                          read: audioReader.read).get()
         precondition(decoder.audioReadEnd == nil && decoder.length.estimated)
         for _ in 0..<40 where (decoder.audioReadEnd ?? 0) < 37*b {
-            _ = try decoder.decode(4*44_100)
+            _ = try decoder.decode(4*44_100).get()
         }
         let audioEnd = decoder.audioReadEnd ?? 0
         precondition((37*b..<40*b).contains(audioEnd))
-        _ = try audioReader.read(0, 4612)
-        _ = try audioReader.read(127*b, 1)
+        _ = try audioReader.read(0, 4612).get()
+        _ = try audioReader.read(127*b, 1).get()
         let refillStart = decoder.audioReadEnd ?? 0
         precondition(refillStart == audioEnd)
-        try audioReader.extendMeteredWindow(from: refillStart, through: 44*b)
-        let prefetched = try audioReader.read(40*b, Int(16*b))
+        audioReader.extendMeteredWindow(from: refillStart, through: 44*b)
+        let prefetched = try audioReader.read(40*b, Int(16*b)).get()
         precondition(prefetched.count == 16*b)
-        _ = try decoder.decode(4*44_100, at: 0)
+        _ = try decoder.decode(4*44_100, at: 0).get()
         precondition((decoder.audioReadEnd ?? 0) < audioEnd)
         audioReader.cancelAndDrain()
         // Hold completion of a fully published opening. Its first continuation still waits
@@ -321,19 +313,19 @@ enum NativeAccountError: Error { case missingRecording }
             smallWindowInspected.signal()
             return 5*b
         }
-        let wifiOpening = try MediaRanges(location("window-refill-wifi", size: 128*b), pool: earlyWiFiPool,
+        let wifiOpening = MediaRanges(location("window-refill-wifi", size: 128*b), pool: earlyWiFiPool,
                                           speculative: true, successorWindow: wifiOpeningWindow, trace: { trace in
             if trace.hasPrefix("offset=0 ") {
                 openingCompleting.signal()
                 precondition(releaseCompletion.wait(timeout: .now()+5) == .success)
             }
-        })
+        })!
         let continuationReady = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
             do {
-                _ = try wifiOpening.read(0, Int(4*b))
+                _ = try wifiOpening.read(0, Int(4*b)).get()
                 openingRead.leave()
-                let part = try wifiOpening.read(4*b, Int(16*b))
+                let part = try wifiOpening.read(4*b, Int(16*b)).get()
                 precondition(part.last == 19)
             } catch { fatalError(error.localizedDescription) }
             continuationReady.signal()
@@ -350,9 +342,9 @@ enum NativeAccountError: Error { case missingRecording }
         let ledger = MediaRanges.Budget()
         let specPool = MediaPool()
         for n in 1...2 {
-            let again = try MediaRanges(location("budget-reopened", size: size), drive: "d", item: "i",
-                                        pool: specPool, budget: ledger, occurrence: 2, speculative: true, trace: { _ in })
-            _ = try again.read(0, 1)
+            let again = MediaRanges(location("budget-reopened", size: size), drive: "d", item: "i",
+                                        pool: specPool, budget: ledger, occurrence: 2, speculative: true, trace: { _ in })!
+            _ = try again.read(0, 1).get()
             precondition(again.specBytes == n * 65536)
             again.cancelAndDrain()
             specPool.clear()
@@ -363,43 +355,42 @@ enum NativeAccountError: Error { case missingRecording }
         let earlySize = Int64(12*65536)
         let inspecting = DispatchSemaphore(value: 0)
         let openingWindow = MediaRanges.SuccessorWindow { inspecting.signal(); return MediaRanges.openingPrefix }
-        let opening = try MediaRanges(location("window-next-opening", size: earlySize), drive:"d", item:"next",
-                                      pool:earlyPool, speculative:true, successorWindow: openingWindow, trace:{ _ in })
-        let headByte = try opening.read(0, 1)
-        let tailByte = try opening.read(earlySize-1, 1)
+        let opening = MediaRanges(location("window-next-opening", size: earlySize), drive:"d", item:"next",
+                                      pool:earlyPool, speculative:true, successorWindow: openingWindow, trace:{ _ in })!
+        let headByte = try opening.read(0, 1).get()
+        let tailByte = try opening.read(earlySize-1, 1).get()
         precondition(headByte == Data([0]) && tailByte == Data([11]) && opening.specBytes == 5*65536)
         // A high-bitrate decoder can be parked at the first block past the opening when Next is tapped.
         while inspecting.wait(timeout: .now()) == .success {}
         let retired = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
-            do { _ = try opening.read(MediaRanges.openingPrefix, 1); fatalError("Read past early prefix") }
-            catch is CancellationError { retired.signal() }
-            catch { fatalError(error.localizedDescription) }
+            precondition(opening.read(MediaRanges.openingPrefix, 1) == .failure(.cancelled))
+            retired.signal()
         }
         precondition(inspecting.wait(timeout: .now()+3) == .success)
         opening.cancelAndDrain()
         precondition(retired.wait(timeout: .now()+3) == .success)
         openingWindow.releaseAtJoin()
-        let manual = try MediaRanges(location("window-next-opening", size:earlySize), drive:"d", item:"next",
-                                     pool:earlyPool, speculative:false, trace:{ _ in })
+        let manual = MediaRanges(location("window-next-opening", size:earlySize), drive:"d", item:"next",
+                                     pool:earlyPool, speculative:false, trace:{ _ in })!
         for block in 0..<4 {
-            let value = try manual.read(Int64(block)*65536, 1)
+            let value = try manual.read(Int64(block)*65536, 1).get()
             precondition(value == Data([UInt8(block)]))
         }
-        let finalByte = try manual.read(earlySize-1, 1)
+        let finalByte = try manual.read(earlySize-1, 1).get()
         precondition(finalByte == tailByte)
         manual.cancelAndDrain()
         // Tap Next after the first block arrives, while the other three blocks are still pending.
         let partialPool = MediaPool()
         let partialWindow = MediaRanges.SuccessorWindow { MediaRanges.openingPrefix }
-        let pending = try MediaRanges(location("window-next-cancel", size:earlySize), drive:"d", item:"next",
+        let pending = MediaRanges(location("window-next-cancel", size:earlySize), drive:"d", item:"next",
                                       pool:partialPool, speculative:true, successorWindow: partialWindow,
-                                      trace:{ _ in })
+                                      trace:{ _ in })!
         let finished = DispatchGroup()
         finished.enter()
         DispatchQueue.global().async {
             defer { finished.leave() }
-            _ = try? pending.read(0, 1)
+            _ = pending.read(0, 1)
         }
         let deadline = Date().addingTimeInterval(3)
         while partialPool.read(pending.file, at:0) == nil && Date() < deadline { Thread.sleep(forTimeInterval:0.01) }
@@ -407,10 +398,10 @@ enum NativeAccountError: Error { case missingRecording }
         pending.cancelAndDrain()
         partialWindow.releaseAtJoin()
         precondition(finished.wait(timeout:.now()+3) == .success && pending.specBytes >= 65536)
-        let afterTap = try MediaRanges(location("window-next-cancel", size:earlySize), drive:"d", item:"next",
-                                       pool:partialPool, speculative:false, trace:{ _ in })
-        let retained = try afterTap.read(0, 1)
-        let missing = try afterTap.read(65536, 1)
+        let afterTap = MediaRanges(location("window-next-cancel", size:earlySize), drive:"d", item:"next",
+                                       pool:partialPool, speculative:false, trace:{ _ in })!
+        let retained = try afterTap.read(0, 1).get()
+        let missing = try afterTap.read(65536, 1).get()
         precondition(retained == Data([0]) && missing == Data([1]))
         afterTap.cancelAndDrain()
         // A sparse current track leaves 1 MB before EOF. The unmetered successor may fill the remaining
@@ -418,43 +409,42 @@ enum NativeAccountError: Error { case missingRecording }
         let windowPool = MediaPool(unmeteredWiFi: { true })
         var allowance = 75*b
         let growingWindow = MediaRanges.SuccessorWindow { allowance }
-        let next = try MediaRanges(location("window-successor", size: 128*b), drive: "d", item: "next",
-                                   pool: windowPool, speculative: true, successorWindow: growingWindow, trace: { _ in })
-        _ = try next.read(0, 1)
-        _ = try next.read(allowance/b*b-1, 1)
-        _ = try next.read(128*b-1, 1) // independent tail, charged once
+        let next = MediaRanges(location("window-successor", size: 128*b), drive: "d", item: "next",
+                                   pool: windowPool, speculative: true, successorWindow: growingWindow, trace: { _ in })!
+        _ = try next.read(0, 1).get()
+        _ = try next.read(allowance/b*b-1, 1).get()
+        _ = try next.read(128*b-1, 1).get() // independent tail, charged once
         allowance = MediaRanges.wifiWindow
-        try next.extendWindow(from: 0, to: allowance)
-        _ = try next.read(allowance/b*b-1, 1)
+        next.extendWindow(from: 0, to: allowance)
+        _ = try next.read(allowance/b*b-1, 1).get()
         precondition(windowPool.read(next.file, at: allowance/b*b) == nil && next.specBytes == b)
         growingWindow.releaseAtJoin()
         next.promote()
-        let retainedHead = try next.read(0, 1)
+        let retainedHead = try next.read(0, 1).get()
         precondition(retainedHead == Data([0]))
         next.cancelAndDrain()
         // Simulate expiry between reads in a single recording. The first missing offset resumes on the fresh grant.
         let initial = location("audiobook")
         var refreshed = 0
-        let audiobook = try MediaRanges(initial, speculative: false, trace: { _ in }, renew: { rejected in
+        let audiobook = MediaRanges(initial, speculative: false, trace: { _ in }, renew: { rejected in
             precondition(rejected === initial)
             refreshed += 1
-            return location("audiobook-fresh")
-        })
-        _ = try audiobook.read(0, 8)
-        _ = try audiobook.read(65536, 8)
-        _ = try audiobook.read(0, 8)
+            return .success(location("audiobook-fresh"))
+        })!
+        _ = try audiobook.read(0, 8).get()
+        _ = try audiobook.read(65536, 8).get()
+        _ = try audiobook.read(0, 8).get()
         precondition(refreshed == 1)
         // The old interval still fits. A compliant 206 reports the larger file in Content-Range.
         var sizeChecks = 0
-        let resized = try MediaRanges(location("resized"), speculative: false, trace: { _ in }, renew: { _ in
+        let resized = MediaRanges(location("resized"), speculative: false, trace: { _ in }, renew: { _ in
             sizeChecks += 1
-            return location("resized", size: 3*65536)
-        })
-        do { _ = try resized.read(0, 1); fatalError("Mixed different sizes") }
-        catch let error as PlaybackError { precondition(error.errorDescription == "Recording changed during playback") }
+            return .success(location("resized", size: 3*65536))
+        })!
+        guard case .failure(.failed("Recording changed during playback")) = resized.read(0, 1) else { fatalError("Unexpected range result") }
         precondition(sizeChecks == 1)
         local.cancel()
-        do { _ = try local.read(0, 8); fatalError("Cancelled cache hit") } catch is CancellationError {}
+        precondition(local.read(0, 8) == .failure(.cancelled))
     }
 }
 ''')

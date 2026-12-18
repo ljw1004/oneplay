@@ -284,12 +284,12 @@ export function createSelect(
     // -- Modals ---------------------------------------------------------------
 
     /** The first favorite unfolds home in place. Later creations open the new favorite. */
-    const saveFavoriteAndExitSelect = async (favorite: Favorite, modal: HTMLElement, close: () => void): Promise<void> => {
+    const saveFavoriteAndExitSelect = async (favorite: Favorite, modal: HTMLElement, close: () => void) => {
         const wasFolded = solePrimaryLibraryKey(roots) !== undefined;
         // favorites.add owns the existing local/cloud write policy. A rejected edit has no destination.
         const added = await favorites.add(favorite);
         if (!modal.isConnected) return;
-        if (!added) throw new Error('Could not create this favorite.');
+        if (!added) return {ok: false as const, error: 'Could not create this favorite.'};
         close();
         select.exitSelectMode();
         if (!wasFolded) await select.onNavigateToFav(favorite.id);
@@ -313,7 +313,7 @@ export function createSelect(
             modal.appendChild(label);
 
             addModalActions(modal, close, 'Create', async () => {
-                await saveFavoriteAndExitSelect({
+                return saveFavoriteAndExitSelect({
                     kind: 'shortcut',
                     id: crypto.randomUUID(),
                     name: folderName,
@@ -414,7 +414,7 @@ export function createSelect(
             const confirmBtn = addModalActions(modal, close, 'Create', async () => {
                 const name = input.value.trim();
                 if (!isPlaylistNameUnique(name)) return;
-                await saveFavoriteAndExitSelect({
+                return saveFavoriteAndExitSelect({
                     kind: 'playlist',
                     id: crypto.randomUUID(),
                     name,
@@ -679,8 +679,10 @@ export function createSelect(
             renderOfflineModal();
             try {
                 if (action === 'retry') await downloads.clearError?.();
-                else if (folder && membership) await favorites.setFolderPinned(folder, action === 'pin', roots);
-                else if (typeof target === 'string') {
+                else if (folder && membership) {
+                    const current = await favorites.setFolderPinned(folder, action === 'pin', roots);
+                    if (!current) saveError = 'The folder has changed. Select it again.';
+                } else if (typeof target === 'string') {
                     if (action === 'resume' && downloads.getSnapshot().lastError) await downloads.clearError?.();
                     await favorites.setOfflinePin(target, action === 'unpin' ? undefined : {paused: action === 'pause'});
                 }

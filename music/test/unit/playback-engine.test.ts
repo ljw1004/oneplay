@@ -270,7 +270,7 @@ describe('browser playback URL renewal', () => {
         let calls = 0;
         const engine = new PlaybackUrlEngine(() => {
             if (++calls === 1) throw new Error('Lookup unavailable');
-            return Promise.resolve({ url: mediaUrl });
+            return Promise.resolve({ok: true, value: {url: mediaUrl}});
         });
         const first = engine.getTrackUrl('drive', 'item');
         assert.equal(first.type, 'promise');
@@ -291,15 +291,20 @@ describe('browser playback URL renewal', () => {
         const initial = engine.getTrackUrl('drive', 'item');
         assert.equal(initial.type, 'promise');
         assert.equal(await initial.promise, mediaUrl);
-        for (const result of [new Response(null, { status: 503 }), Response.json({})]) {
+        for (const [result, expected] of [
+            [new Response(null, { status: 503 }), mediaUrl],
+            [new Response('malformed'), mediaUrl],
+            [Response.json({ '@microsoft.graph.downloadUrl': 123 }), mediaUrl],
+            [Response.json({}), undefined],
+        ] as const) {
             assert.deepEqual(engine.getTrackUrl('drive', 'item'), { type: 'value', value: mediaUrl });
             assert.deepEqual(engine.getTrackUrl('drive', 'item'), { type: 'value', value: mediaUrl });
             renewed.resolve(result);
             // Drain the lookup and Response body microtasks before observing the ready cache.
             await new Promise<void>(resolve => setImmediate(resolve));
-            assert.equal(engine.getCachedTrackUrl('drive', 'item'), result.ok ? undefined : mediaUrl);
+            assert.equal(engine.getCachedTrackUrl('drive', 'item'), expected);
             renewed = deferred<Response>();
         }
-        assert.equal(calls, 3);
+        assert.equal(calls, 5);
     });
 });

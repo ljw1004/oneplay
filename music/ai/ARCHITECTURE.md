@@ -72,7 +72,7 @@ The browser keeps Demo library state in a distinct IndexedDB database and localS
   - **src/index-startup.ts** — Owns opening, visible-wait retry, indexing, sign-in and failure rendering.
   - **src/index-sync.ts** — Sync orchestrator. Owns pull single-flight, periodic/online scheduling, account/share probe/index refresh, and settings sync status projection.
 - **src/auth.ts** — OAuth2 PKCE against Microsoft Entra. The browser fetch wrapper owns authenticated requests, token renewal, and network evidence.
-- **src/provider.ts** — Text document and browser media contracts. A missing document is distinct from failure. Browser downloads return complete Blobs. Returned status errors preserve the caller's evidence and retry policy.
+- **src/provider.ts** — Shared `Result<T, E>` and browser document and media contracts. Only a confirmed document miss returns success with null. Downloads succeed with complete Blobs. Decisions consume typed outcomes. Diagnostics are opaque. Swift uses Result and resolves admission replies for sign-in, demo opening and queue start with the same tagged shape. [M26](PLAN-M26-results.md)
 - **src/onedrive-provider.ts** — OneDrive adapter for app-folder documents, share redemption, catalog probes, index construction, and browser media. `index.ts` binds the browser or native Graph transport to it. The native share proof stays with its original response.
 - **src/indexer.ts** — Builds the music index by walking OneDrive via batched Graph API. Per-folder cache files on OneDrive enable incremental re-indexing by folder path.
 - **src/db.ts** — Key-value wrapper around IndexedDB. Two stores: "data" (index and favorites cache) and "audio" (offline audio blobs).
@@ -467,13 +467,10 @@ pulls are suppressed in signed-out/not-online states.
   `interaction_required`, and no active audio playback.
 - "Playback in progress" for redirect suppression means active audio output
   (`!audioEl.paused`), not merely restored playback metadata.
-- `fetchAccountInfo` doubles as connectivity probe. Any 4xx is evidence the
-  server responded; 5xx/timeouts/network exceptions are treated as no
-  connectivity evidence.
+- `fetchAccountInfo` doubles as connectivity probe. 408, 429, 5xx and transport failures cannot establish a need for interactive sign-in.
 - In `signed-out` evidence state, Settings presents reconnect (interactive
   auth), not sign-out.
-- Refresh-token sentinel invalidation is only for 4xx client failures. 5xx and
-  transient network failures do not force token invalidation.
+- A grant rejection (400, 401 or 403) invalidates browser tokens and reports an account-wide 401. Other token-service failures cannot be interpreted as item responses. The account owns renewal. Each caller can abandon its own wait.
 - Opening offers an optional **Try again** after 15 seconds of observed
   visibility. Hiding before the offer resets the interval. Progress or a
   concrete outcome ends the timer. A valid late result still renders.
@@ -497,6 +494,7 @@ pulls are suppressed in signed-out/not-online states.
 
 - Each folder gets one children listing with `$top=10000`. The indexer consumes that page. This per-folder limit is deliberate. [Original indexing decisions](PLAN-M3.md#learnings-from-example-code)
 - Index requests bound their retry and backoff time. Whole-index rebuilds stop after three consecutive failures without batch progress or six attempts in all. A share disconnect waits for a dispatched cache write to settle before deleting the share cache.
+- A failed batch exchange that started hidden or spanned a hide can have been interrupted by suspension. For transport errors and deadlines, keep the in-memory queue and repeat only those requests when visible. Cancellation still drains dispatched PUTs, server throttle backoff retains its limits and successful background work proceeds. Each new exchange needs its own interruption evidence. Real and synthetic 503s both count toward the three-exchange throttle limit. Both forms of 504 use ordinary build retries outside an interruption. An actual deadline ends a foreground attempt. Only a hidden exchange qualifies for a fresh deadline after wake. [M25](PLAN-M25-lockscreen.md)
 - A shared folder listing is cached by OneDrive link. Reconnecting that link can show its last cached listing while the index refreshes. Pins belong to a particular connection UUID, so a reconnected share starts with its old pins cleared.
 
 ### Settings, shares, and refresh UI contracts
@@ -514,6 +512,7 @@ pulls are suppressed in signed-out/not-online states.
   hooks and debug callers.
 - Share rows with unavailable data (first index pending/probe failure/initial
   build failure) route users to Settings instead of inert empty navigation.
+- Settings advances “Last updated” and shows ✓ only after verifying share membership and every current root or committing its replacement. Historical timestamps carry no tick until verified. A cached timeout can remain quietly pending while primary checks continue.
 - Settings success copy never masks latest failure; runtime latest-failure wins
   until a new attempt starts.
 - "Checking for updates" represents probe/sync phase only, not the full share
@@ -533,10 +532,10 @@ pulls are suppressed in signed-out/not-online states.
 - `paused` is prioritization state, not durable user intent.
 - Error policy:
   - 404: remove from queue.
-  - 429/503/transient fetch: push to back for retry.
-  - Timeout: transition evidence to no-evidence.
-  - Auth failure: transition to signed-out.
-  - Other unexpected errors: remove.
+  - 429 pauses dispatch for Retry-After or the fallback delay.
+  - 503, transport failures and timeouts requeue the item and wait for fresh evidence.
+  - Authentication failure triggers a queue rebuild on reconnect.
+  - Storage faults remain local and do not classify connectivity.
 - Playback streaming and background downloads are concurrent (no explicit
   playback-vs-download prioritization).
 - Favorite popup text reflects offline-marked state only (not download

@@ -10,17 +10,17 @@
  * - Startup status rendering (owned by index-startup.ts).
  * - App composition/tree-playback-select wiring (owned by index.ts).
  */
-import { readGraphJson, type Auth, type EvidenceState } from './auth.js';
+import { readGraphJsonResult, type Auth, type EvidenceState } from './auth.js';
 import type { NativeLibrary } from './native-library.js';
 import type { OneDriveProvider } from './onedrive-provider.js';
-import { ProviderHttpError } from './provider.js';
 import { dbGet, dbPut, dbDelete, dbClear } from './db.js';
-import { log, logError, logCatch, errorMessage, errorDetail } from './logger.js';
+import { log, logError, logCatch, errorDetail } from './logger.js';
 import {
     type MusicData,
     type MusicDriveItem,
     type AccountInfo,
     type IndexProgress,
+    type IndexFailure,
     type MusicFolder,
     isCurrentIndex,
 } from './indexer.js';
@@ -101,9 +101,8 @@ const PULL_INTERVAL_MS = 5 * 60 * 1000;
 const INDEX_TIMEOUT_RETRY_MS = 10_000;
 
 /** A completed rebuild can report the batch deadline or an HTTP gateway timeout. */
-function isIndexBuildTimeout(error: unknown): boolean {
-    return (error instanceof Error && error.name === 'TimeoutError')
-        || (error instanceof ProviderHttpError && error.status === 504);
+function isIndexBuildTimeout(error: IndexFailure): boolean {
+    return error.kind === 'deadline' || (error.kind === 'http' && error.status === 504);
 }
 
 function shareDeniedReasonText(reason: string | undefined): string | undefined {
@@ -112,7 +111,6 @@ function shareDeniedReasonText(reason: string | undefined): string | undefined {
 }
 
 function deniedReasonFromStatus(status: number): string {
-    if (status === 401) return 'Sign-in expired (401)';
     if (status === 403) return 'Permission denied (403)';
     if (status === 404) return 'Share no longer available (404)';
     return `Share unavailable (${status})`;
@@ -213,7 +211,9 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
     // Browser sign-in replaces the document. Later transport evidence
     // cannot reopen admission for that rejected session.
     let browserPrimaryRequiresSignIn = false;
-    let settingsCheckingForUpdatesInFlight = false;
+    let checkingIndexes = false;
+    // A timestamp restored from a previous document is history, not proof of freshness.
+    let indexesCurrent = false;
 
     const getTree = (): TreeView | undefined => deps.getTree();
     const getPlayback = (): Playback | undefined => deps.getPlayback();
@@ -244,14 +244,6 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         setLatestIndexFailureIntoRuntimeStateAndPushUi(undefined);
     };
 
-    const setLatestIndexFailureFromErrorAndPushUi = (label: string, error: unknown): void => {
-        setLatestIndexFailureIntoRuntimeStateAndPushUi({
-            label,
-            message: errorMessage(error),
-            at: Date.now(),
-        });
-    };
-
     const setLatestIndexFailureFromMessageAndPushUi = (label: string, message: string): void => {
         setLatestIndexFailureIntoRuntimeStateAndPushUi({
             label,
@@ -267,29 +259,21 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
             id: share.id,
             label: share.name,
             progress: shareIndexProgressByShareId.get(share.shareId),
+            updating: shareBuild?.recordID === share.id,
+            pending: indexTimeouts.has(share.id),
         }));
     };
 
     const updateSettingsIndexSection = (): void => {
         getSettings()?.updateIndexSection({
-            checkingForUpdates: settingsCheckingForUpdatesInFlight,
+            checkingForUpdates: checkingIndexes && !latestIndexProgress && !shareBuild,
+            indexesCurrent,
+            primaryPending: !!savedInfoRef && indexTimeouts.has(savedInfoRef.driveId),
             indexProgress: latestIndexProgress,
             shareRows: buildSettingsShareIndexRows(),
             lastIndexUpdatedAt,
             latestFailure: latestIndexFailure,
         });
-    };
-
-    const writeIndexLastUpdatedNow = (): void => {
-        lastIndexUpdatedAt = Date.now();
-        localStorage.setItem('oneplay_music_index_last_updated', String(lastIndexUpdatedAt));
-        updateSettingsIndexSection();
-    };
-
-    const setSettingsCheckingForUpdatesInFlight = (value: boolean): void => {
-        if (settingsCheckingForUpdatesInFlight === value) return;
-        settingsCheckingForUpdatesInFlight = value;
-        updateSettingsIndexSection();
     };
 
     const updateAccountDataFromTreeRoots = (): void => {
@@ -458,7 +442,14 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
             }
             return undefined;
         }
-        return readGraphJson(musicR, 'music folder');
+        const body = await readGraphJsonResult(musicR, 'music folder');
+        if (signal.aborted || !deps.canPull()) return;
+        if (!body.ok || !body.value?.id || !Number.isFinite(body.value.size)) {
+            setLatestIndexFailureFromMessageAndPushUi('OneDrive', 'Could not read Music folder details.');
+            showPrimaryOpeningFailure();
+            return;
+        }
+        return body.value;
     };
 
     const refreshIndexIfNeeded = async (
@@ -472,7 +463,6 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
             indexTimeouts.delete(freshInfo.driveId);
             log('cache is current, no re-index needed');
             log(`index end: primary status=up-to-date driveId=${freshInfo.driveId}`);
-            writeIndexLastUpdatedNow();
             currentFolders.set(freshInfo.driveId, cachedData.folder);
             return;
         }
@@ -491,9 +481,18 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         const indexStartedAt = Date.now();
         log(`index start: primary mode=${isReindex ? 'reindex' : 'first-time'} driveId=${freshInfo.driveId}`);
 
-        let data: MusicData | undefined;
+        const reportFailure = (message: string, failure?: IndexFailure) => {
+            latestIndexProgress = undefined;
+            updateSettingsIndexSection();
+            logError(`index end: primary status=failed driveId=${freshInfo.driveId} durationMs=${Date.now() - indexStartedAt}`);
+            if (cachedData) deps.showTree(freshInfo, cachedData, false);
+            const timedOut = isReindex && !!failure && isIndexBuildTimeout(failure);
+            recordIndexRefreshFailure(freshInfo.driveId, timedOut);
+            if (!timedOut) setLatestIndexFailureFromMessageAndPushUi('OneDrive', message);
+            if (!isReindex) showPrimaryOpeningFailure(failure?.kind === 'http' && failure.status === 401);
+        };
         try {
-            data = await deps.oneDrive.buildAndCacheIndex(
+            const result = await deps.oneDrive.buildAndCacheIndex(
                 musicDriveItem,
                 (p) => {
                     latestIndexProgress = p;
@@ -505,6 +504,8 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
                 signal,
             );
             if (signal.aborted || !deps.canPull()) return;
+            if (!result.ok) return reportFailure(result.error.message, result.error);
+            const data = result.value;
             if (!deps.hasInstalledTree() && data.count === 0) {
                 deps.showUnusableLibrary('empty');
                 return;
@@ -513,31 +514,19 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
             await dbPut(indexKey(freshInfo.driveId), data);
             if (!deps.canPull()) return;
             deps.showTree(freshInfo, data);
+            indexTimeouts.delete(freshInfo.driveId);
+            currentFolders.set(freshInfo.driveId, data.folder);
+            cachedDataRef = data;
+            latestIndexProgress = undefined;
+            log(`index end: primary status=ok driveId=${freshInfo.driveId} tracks=${data.count} durationMs=${Date.now() - indexStartedAt}`);
         } catch (e) {
             if (signal.aborted) return;
             // A partial first installation already closed admission. Leave its
             // retry screen in place and stop all remaining tree-dependent work.
             if (!deps.canPull()) throw e;
-            latestIndexProgress = undefined;
-            updateSettingsIndexSection();
-            logError(`index end: primary status=failed driveId=${freshInfo.driveId} durationMs=${Date.now() - indexStartedAt}`);
-            logError(`indexing failed: ${errorDetail(e)}`);
-            // Restoring the previous root before projecting the warning keeps
-            // the warning redraw from retrying the rejected render.
-            if (isReindex && cachedData) deps.showTree(freshInfo, cachedData, false);
-            const timedOut = data === undefined && isReindex && isIndexBuildTimeout(e);
-            recordIndexRefreshFailure(freshInfo.driveId, timedOut);
-            if (timedOut) return;
-            setLatestIndexFailureFromErrorAndPushUi('OneDrive', e);
-            if (!isReindex) showPrimaryOpeningFailure(e instanceof ProviderHttpError && e.status === 401);
-            return;
+            logCatch('indexing failed')(e);
+            return reportFailure('Could not update the library.');
         }
-        indexTimeouts.delete(freshInfo.driveId);
-        currentFolders.set(freshInfo.driveId, data.folder);
-        cachedDataRef = data;
-        latestIndexProgress = undefined;
-        log(`index end: primary status=ok driveId=${freshInfo.driveId} tracks=${data.count} durationMs=${Date.now() - indexStartedAt}`);
-        writeIndexLastUpdatedNow();
         deps.computeAndPushOfflineState();
         browserAuth?.transition('evidence:signed-in');
     };
@@ -554,12 +543,12 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
                 const durationMs = Date.now() - startedAt;
                 if (signal.aborted || !stillConnected(share)) return { share, status: 'skipped' };
                 if (!r.ok) {
-                    if (native && (r.status === 401 || r.headers.has('X-OnePlay-Account-Error'))) {
-                        // MSAL lost the account. Keep this share's last permission state and cached tracks.
+                    if (r.status === 401 || r.headers.has('X-OnePlay-Account-Error')) {
+                        // The account needs renewal. Keep this share's last permission state and cached tracks.
                         log(`share probe requires reconnect (${durationMs}ms, status=401)`);
                         return { share, status: 'failed' };
                     }
-                    if (r.status === 401 || r.status === 403 || r.status === 404) {
+                    if (r.status === 403 || r.status === 404) {
                         if (applyAccess && !await applyAccess(r, false, () => stillConnected(share))) return {share, status: 'skipped'};
                         shares.setDeniedState(share.rootKey, deniedReasonFromStatus(r.status));
                         log(`share probe denied: ${share.name} (${durationMs}ms, status=${r.status})`);
@@ -570,11 +559,15 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
                     setLatestIndexFailureFromMessageAndPushUi(share.name, `Probe failed (${failureMessage})`);
                     return { share, status: 'failed', failureMessage };
                 }
-                const item = await readGraphJson(r, 'share probe');
+                const body = await readGraphJsonResult(r, 'share probe');
                 if (signal.aborted || !stillConnected(share)) return { share, status: 'skipped' };
                 // Missing/malformed metadata is not a permission result. A verified response
                 // for this exact item can establish that it is no longer a folder.
-                if (native && item?.id !== share.rootItemId) return {share, status: 'failed'};
+                if (!body.ok || body.value?.id !== share.rootItemId || (body.value.folder && !Number.isFinite(body.value.size))) {
+                    setLatestIndexFailureFromMessageAndPushUi(share.name, 'Could not read shared folder details.');
+                    return {share, status: 'failed'};
+                }
+                const item = body.value;
                 if (applyAccess && !await applyAccess(r, !!item?.folder, () => stillConnected(share))) return {share, status: 'skipped'};
                 if (!item?.folder) {
                     shares.setDeniedState(share.rootKey, 'Shared folder is no longer accessible');
@@ -587,7 +580,7 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
             } catch (e) {
                 if (signal.aborted || !stillConnected(share)) return { share, status: 'skipped' };
                 logCatch(`share probe ${share.name}`)(e);
-                const failureMessage = errorMessage(e);
+                const failureMessage = 'Could not read shared folder details.';
                 setLatestIndexFailureFromMessageAndPushUi(share.name, `Probe failed (${failureMessage})`);
                 return { share, status: 'failed', failureMessage };
             }
@@ -628,14 +621,18 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
             shareReindexingByShareId.set(share.shareId, true);
             shareIndexProgressByShareId.set(share.shareId, undefined);
             syncShareRootsIntoTreeAndPlayback();
-            updateSettingsIndexSection();
 
             const buildStartedAt = Date.now();
             log(`index start: share share=${share.name}`);
             const cancel = new AbortController();
-            let built = false;
+            const reportFailure = (message: string, timedOut: boolean) => {
+                logError(`index end: share status=failed share=${share.name} durationMs=${Date.now() - buildStartedAt}`);
+                logError(`share index failed label=${share.name} ${message}`);
+                recordIndexRefreshFailure(share.id, timedOut);
+                if (!timedOut) setLatestIndexFailureFromMessageAndPushUi(share.name, message);
+            };
             const done = (async () => {
-                const data = await deps.oneDrive.buildAndCacheIndex(
+                const result = await deps.oneDrive.buildAndCacheIndex(
                     driveItem,
                     (p) => {
                         shareIndexProgressByShareId.set(share.shareId, p);
@@ -645,8 +642,9 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
                     share.shareId,
                     cancel.signal,
                 );
-                built = true;
-                if (!stillConnected(share)) return;
+                if (cancel.signal.aborted || !stillConnected(share)) return;
+                if (!result.ok) return reportFailure(result.error.message, !!cached && isIndexBuildTimeout(result.error));
+                const data = result.value;
                 await dbPut(indexShareKey(share.shareId), data);
                 if (!stillConnected(share)) return;
                 shareCachedDataByShareId.set(share.shareId, data);
@@ -656,22 +654,13 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
                 log(`index end: share status=ok share=${share.name} tracks=${data.count} durationMs=${buildDurationMs}`);
             })();
             shareBuild = { recordID: share.id, cancel, done };
+            updateSettingsIndexSection();
             try {
                 await done;
             } catch (e) {
                 if (cancel.signal.aborted || !stillConnected(share)) continue;
-                logError(`index end: share status=failed share=${share.name} durationMs=${Date.now() - buildStartedAt}`);
-                const fallbackStack = e instanceof Error && typeof e.stack === 'string' && e.stack.trim()
-                    ? undefined
-                    : (new Error('Captured stack for share index failure logging')).stack;
-                logError(
-                    `share index failed label=${share.name} `
-                    + `${errorDetail(e)}`
-                    + (fallbackStack ? `\n${fallbackStack}` : ''),
-                );
-                const timedOut = !built && cached !== undefined && isIndexBuildTimeout(e);
-                recordIndexRefreshFailure(share.id, timedOut);
-                if (!timedOut) setLatestIndexFailureFromErrorAndPushUi(share.name, e);
+                logCatch('share index')(e);
+                reportFailure('Could not update the shared folder.', false);
             } finally {
                 shareBuild = undefined;
                 if (stillConnected(share)) {
@@ -735,13 +724,12 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
             fetchMusicFolderMetadata(signal).catch(error => {
                 if (signal.aborted) return undefined;
                 logCatch('music folder probe')(error);
-                setLatestIndexFailureFromErrorAndPushUi('OneDrive', error);
+                setLatestIndexFailureFromMessageAndPushUi('OneDrive', 'Could not read Music folder details.');
                 showPrimaryOpeningFailure();
                 return undefined;
             }),
             probeShareRootsConcurrently(signal),
         ]);
-        setSettingsCheckingForUpdatesInFlight(false);
         if (!deps.canPull()) { await favoritesRead; return; }
         if (musicDriveItem) {
             log(`music folder: ${musicDriveItem.name}, size=${musicDriveItem.size}`);
@@ -751,6 +739,17 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
         // Primary and share access are independent; a failed Music probe cannot cancel a healthy share refresh.
         if (deps.canPull()) await refreshShareIndexesSequentially(shareProbes, retryPausedIndexes);
         syncShareRootsIntoTreeAndPlayback();
+        // Each root enters currentFolders only on a size/schema match or after local commit.
+        // The membership read must also succeed, even when the cached share list is empty.
+        if (deps.canPull() && sharesChecked && currentFolders.has(freshInfo.driveId)
+            && getShares()?.getAll().every(share => currentFolders.has(share.rootKey))) {
+            indexesCurrent = true;
+            lastIndexUpdatedAt = Date.now();
+            localStorage.setItem('oneplay_music_index_last_updated', String(lastIndexUpdatedAt));
+        }
+        // Favorites can still be reading their response body after every index settles.
+        checkingIndexes = false;
+        updateSettingsIndexSection();
         const favoritesChecked = await favoritesRead;
         const tree = getTree();
         // Healing can upload a rewritten document. Wait for the cloud intent and its sources before doing so.
@@ -808,7 +807,11 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
             // signs in. An empty library then needs a fresh pull.
             if (!deps.hasInstalledTree() && ((browserAuth && source === 'online')
                 || (native && source === 'settings-refresh'))) openingRecoveryPending = source;
-            if (retryPausedIndexes && !retryPausedIndexesInFlight && indexRecoveryPending !== 'settings-refresh'
+            // Refresh is available once indexing finishes, even if favorites are still settling.
+            if (source === 'settings-refresh' && !checkingIndexes && deps.hasInstalledTree()) {
+                checkingIndexes = true; // Keep the queued refresh visible across Settings reopen.
+                indexRecoveryPending = source;
+            } else if (retryPausedIndexes && !retryPausedIndexesInFlight && indexRecoveryPending !== 'settings-refresh'
                 && [...indexTimeouts.values()].includes(2)) {
                 indexRecoveryPending = source;
             }
@@ -822,9 +825,10 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
             }
             deps.showOpening();
         }
+        indexesCurrent = false;
+        checkingIndexes = true;
         clearLatestIndexFailureIntoRuntimeStateAndPushUi();
         const startedAt = Date.now();
-        setSettingsCheckingForUpdatesInFlight(true);
         const controller = new AbortController();
         pullController = controller;
         retryPausedIndexesInFlight = retryPausedIndexes;
@@ -853,7 +857,7 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
                 }
                 const elapsedMs = Date.now() - startedAt;
                 log(`pull: complete (${source}; ${elapsedMs}ms)`);
-                setSettingsCheckingForUpdatesInFlight(false);
+                checkingIndexes = false;
                 pullInFlightPromise = undefined;
                 pullController = undefined;
                 retryPausedIndexesInFlight = false;
@@ -867,6 +871,7 @@ export function createIndexSync(deps: IndexSyncDeps): IndexSyncController {
     };
 
     const onShareAdded = (record: ShareRecordPersisted): void => {
+        indexesCurrent = false;
         currentFolders.delete(record.rootKey);
         shareReindexingByShareId.set(record.shareId, true);
         syncShareRootsIntoTreeAndPlayback();

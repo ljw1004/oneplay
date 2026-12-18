@@ -17,12 +17,30 @@ describe('demo catalog', () => {
         assert.equal(file.id, blob + '-' + encoded);
         const media = createDemoMedia(() => first);
         assert.deepEqual(await media.playbackUrl(DEMO_SOURCE, file.id), {
-            url: 'https://raw.githubusercontent.com/ljw1004/oneplay-test/' + mediaCommit + '/Music/' + encoded,
+            ok: true, value: {url: 'https://raw.githubusercontent.com/ljw1004/oneplay-test/' + mediaCommit + '/Music/' + encoded},
         });
         const unrelated = parseDemoCatalog({schemaVersion: 1, mediaCommit: 'c'.repeat(40), tracks: [track]});
         assert.ok(unrelated.recordings.has(file.id));
         const replacement = parseDemoCatalog({schemaVersion: 1, mediaCommit, tracks: [{...track, blob: 'd'.repeat(40)}]});
         assert.ok(!replacement.recordings.has(file.id));
+    });
+
+    it('distinguishes a missing recording from an incomplete transfer and caller cancellation', async t => {
+        const catalog = parseDemoCatalog({schemaVersion: 1, mediaCommit, tracks: [track]});
+        const media = createDemoMedia(() => catalog);
+        const [id] = catalog.recordings.keys();
+        const controller = new AbortController();
+        let response = new Response(null, {status: 410});
+        t.mock.method(globalThis, 'fetch', async () => response);
+        const download = () => media.download(DEMO_SOURCE, id, controller.signal);
+        assert.deepEqual(await download(), {ok: false, error: 'unavailable'});
+        response = new Response('partial');
+        assert.deepEqual(await download(), {ok: false, error: 'unreadable'});
+        response = new Response(null, {status: 503, statusText: 'Gone'});
+        assert.deepEqual(await download(), {ok: false, error: 503});
+        const pending = download();
+        controller.abort();
+        assert.deepEqual(await pending, {ok: false, error: 'cancelled'});
     });
 
     it('rejects corrupt, ambiguous and colliding paths before returning any snapshot', () => {

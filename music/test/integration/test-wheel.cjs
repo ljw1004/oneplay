@@ -940,6 +940,79 @@ module.exports = {
         assert.equal((await state()).path, 'B/00');
         assert.ok((await state()).visible);
     },
+    /** Count every command so a seek followed by a synthetic button click cannot pass. */
+    async 'wheel: edge buttons distinguish taps from scrubs'(page) {
+        const url = globalThis.__ONEPLAY_TEST_URL;
+        await page.setViewportSize({width: 390, height: 844});
+        await page.route(url, route => route.fulfill({contentType: 'text/html', body:
+            '<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="index.css"><div id="footer"></div>'}));
+        await page.goto(url);
+        await page.evaluate(async () => {
+            const {attachNativePlayback} = await import('./dist/native-playback.js');
+            window.commands = [];
+            document.addEventListener('pointerdown', e => { window.edgePointer = e.pointerId; }, true);
+            const reply = {sequence: 1, snapshot: {state: 'paused', item: 'a', position: 60, duration: 180}};
+            const native = {state: {}, playback: async (action, {seconds}) => {
+                if (action !== 'snapshot') window.commands.push([action, seconds ?? null]);
+                return reply;
+            }};
+            attachNativePlayback(native, document.querySelector('#footer'), () => {}, () => {}, () => {});
+            window.setTrack = (item, duration) => {
+                Object.assign(reply.snapshot, {item, duration});
+                reply.sequence++;
+                window.dispatchEvent(new CustomEvent('oneplay-playback', {detail: reply}));
+            };
+        });
+        await page.locator('.footer-gripper').click();
+        await page.locator('.expansion').evaluate(async el => {
+            await Promise.allSettled(el.getAnimations().map(a => a.finished));
+        });
+        const commands = () => page.evaluate(() => window.commands.splice(0));
+        const thumb = page.locator('.scrubber-thumb:not([hidden]):not(.fading)');
+        const center = async selector => {
+            const box = await page.locator(selector).boundingBox();
+            return [Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2)];
+        };
+        const [cx, cy] = await center('.scrubber-shell');
+        for (const [side, action, seconds] of [['right', 'next', null], ['bottom', 'skip', -15],
+            ['left', 'previous', null], ['top', 'skip', 30]]) {
+            const [x, y] = await center('.scrubber-edge-button.' + side);
+            const dx = Math.sign(cy - y), dy = Math.sign(x - cx);
+            await page.mouse.move(x, y);
+            await page.mouse.down();
+            await page.mouse.move(x + 5 * dx, y + 5 * dy);
+            assert.equal(await thumb.count(), 0);
+            await page.mouse.up();
+            assert.deepEqual(await commands(), [[action, seconds]]);
+
+            await page.mouse.move(x, y);
+            await page.mouse.down();
+            await page.mouse.move(x + 6 * dx, y + 6 * dy);
+            assert.equal(await thumb.count(), 1);
+            await page.mouse.move(cx + cy - y, cy + x - cx); // Quarter turn, including the first 6 px.
+            assert.equal(await page.locator('.scrubber-text span').textContent(), '1:54 / 3:00');
+            assert.deepEqual(await commands(), []);
+            await page.mouse.up();
+            assert.deepEqual(await commands(), [['seek', 114]]);
+        }
+        const right = '.scrubber-edge-button.right';
+        const [x, y] = await center(right);
+        for (const scenario of ['return', 'cancel', 'changed', 'unknown']) {
+            if (scenario === 'unknown') await page.evaluate(() => window.setTrack('b', 0));
+            await page.mouse.move(x, y);
+            await page.mouse.down();
+            if (scenario === 'changed') await page.evaluate(() => window.setTrack('b', 180));
+            await page.mouse.move(x, y - 12);
+            if (scenario === 'cancel') await page.locator(right).evaluate(el =>
+                el.dispatchEvent(new PointerEvent('pointercancel', {pointerId: window.edgePointer, bubbles: true})));
+            await page.mouse.move(x, y);
+            await page.mouse.up();
+            assert.deepEqual(await commands(), scenario === 'return' ? [['seek', 60]] : [], scenario);
+        }
+        await page.locator(right).press('Enter');
+        await page.locator(right).click();
+        assert.deepEqual(await commands(), [['next', null], ['next', null]]);
+    },
     /** Exercise the real wheel, player and media element without account or timing dependencies. */
     async 'wheel: preview, release, cancellation and stale playback'(page) {
         const url = globalThis.__ONEPLAY_TEST_URL;
@@ -1039,6 +1112,9 @@ module.exports = {
         await page.mouse.up();
         await waitForPosition(28);
         assert.equal(await isPaused(), true, 'paused release');
+
+        await page.locator('.scrubber-edge-button.top').dblclick();
+        await waitForPosition(88);
 
         await play();
         await dragFrom(10);

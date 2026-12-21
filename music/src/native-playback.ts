@@ -247,7 +247,7 @@ export function attachNativePlayback(native: NativeLibrary, footer: HTMLElement,
             }).catch(() => showError('Could not apply or save this play mode.'));
         },
         getDuration: () => sample.duration || undefined,
-        onScrubStart: () => {
+        getScrubGesture: () => {
             if (!sample.duration) return undefined;
             const item = sample.item;
             return {startTime: position(), isCurrent: () => item === sample.item,

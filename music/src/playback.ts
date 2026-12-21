@@ -413,9 +413,8 @@ export function createPlayback(
         drawer,
         getMode: () => playbackMode,
         getDuration,
-        onScrubStart: () => {
+        getScrubGesture: () => {
             if (getDuration() === undefined) return undefined;
-            cancelSeekDebounce();
             const counter = asyncCounter;
             const src = audioEl.src;
             const wasPlaying = !audioEl.paused;
@@ -423,6 +422,7 @@ export function createPlayback(
             const isCurrent = () => asyncCounter === counter && audioEl.src === src;
             return {
                 startTime: audioEl.currentTime,
+                cancelPendingSkip: cancelSeekDebounce,
                 isCurrent,
                 commitScrubIfCurrent(seconds) {
                     if (!isCurrent()) return;

@@ -29,6 +29,8 @@ export interface DrawerView {
 /** A wheel release is valid only for the play on which the pointer went down. */
 interface ScrubGesture {
     readonly startTime: number;
+    /** Repeated skip taps can accumulate until a scrub actually begins. */
+    readonly cancelPendingSkip?: () => void;
     readonly isCurrent: () => boolean;
     /** Seek, apply the press-time play intent and rearm the sleep timer if this play still owns the gesture. */
     readonly commitScrubIfCurrent: (seconds: number) => void;
@@ -39,7 +41,7 @@ export interface PlaybackUiDeps {
     readonly drawer?: DrawerView;
     readonly getMode: () => PlaybackMode;
     readonly getDuration: () => number | undefined;
-    readonly onScrubStart: () => ScrubGesture | undefined;
+    readonly getScrubGesture: () => ScrubGesture | undefined;
     readonly onModeCycleClick?: () => void;
     readonly onLayoutChange: (expanded: boolean) => void;
     readonly onChevronClick: () => void;
@@ -92,6 +94,8 @@ function wheelPosition(shell: HTMLElement, event: PointerEvent | MouseEvent) {
     return {
         angle: Math.atan2(y, x),
         getZone() {
+            // Include the entire button hit box, even where it extends past the ring.
+            if (event.target instanceof HTMLButtonElement) return 'wheel';
             const radius = Math.hypot(x, y);
             const buttons = Array.from(shell.querySelectorAll<HTMLButtonElement>('.scrubber-edge-button'));
             const buttonRadius = buttons.reduce((average, button, index) => {
@@ -273,7 +277,7 @@ export function createPlaybackUi(deps: PlaybackUiDeps): PlaybackUiController {
         const reveal = show && reason !== 'restore' && !fullHeight.matches ? deps.drawer?.captureMarkerReveal() : undefined;
         const revision = actionRevision;
         if (!show) {
-            if (scrub) endScrub(scrub.pointerId);
+            if (press) endScrub(press.down.pointerId);
             if (targetVisible && expansion.contains(document.activeElement)) gripper.focus({preventScroll: true});
         }
         if (reason === 'restore') expansion.style.transition = 'none';
@@ -396,19 +400,30 @@ export function createPlaybackUi(deps: PlaybackUiDeps): PlaybackUiController {
 
     // -- Scrubber interaction ------------------------------------------------
 
-    let scrub: {
-        pointerId: number;
-        gesture: ScrubGesture;
+    const EDGE_DRAG_PX = 6;
+    let press: {
+        down: PointerEvent;
+        owner: HTMLElement;
         startAngle: number;
-        previewTime: number;
+        gesture: ScrubGesture | undefined;
+        previewTime?: number;
     } | undefined;
+    let suppressWheelClick = false;
+
+    /** Only an idle button release may produce a pointer click. A drag can finish
+     * back on its button, and cancellation may produce no click at all. */
+    scrubberShell.addEventListener('click', (e) => {
+        if (suppressWheelClick && e.detail !== 0) e.stopPropagation();
+    }, true);
 
     /** Cancellation only dismisses the thumb. As with the original wheel, the next
      * media update or reopening repaints the time, even when playback is paused. */
     const endScrub = (pointerId: number): void => {
-        if (pointerId !== scrub?.pointerId) return;
-        scrub = undefined;
-        if (scrubberShell.hasPointerCapture(pointerId)) scrubberShell.releasePointerCapture(pointerId);
+        if (pointerId !== press?.down.pointerId) return;
+        const {owner, previewTime} = press;
+        press = undefined;
+        if (owner.hasPointerCapture(pointerId)) owner.releasePointerCapture(pointerId);
+        if (previewTime === undefined) return;
         scrubberThumb.classList.add('fading');
         scrubberThumb.addEventListener('transitionend', () => {
             if (scrubberThumb.classList.contains('fading')) {
@@ -418,51 +433,68 @@ export function createPlaybackUi(deps: PlaybackUiDeps): PlaybackUiController {
         }, { once: true });
     };
 
-    prevBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
-    nextBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
-    skipFwdBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
-    skipBackBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
-    modeLabel.addEventListener('pointerdown', (e) => e.stopPropagation());
-
-    scrubberShell.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0) return;
-        const position = wheelPosition(scrubberShell, e);
-        if (position.getZone() !== 'wheel') return;
-        const gesture = deps.onScrubStart();
-        if (!gesture) return;
-        e.stopPropagation();
-        scrubberShell.setPointerCapture(e.pointerId);
-        scrub = { pointerId: e.pointerId, gesture, startAngle: position.angle, previewTime: gesture.startTime };
+    /** The plain ring starts immediately. A button waits for deliberate motion. */
+    const beginPreview = (gesture: ScrubGesture, angle: number): number => {
+        gesture.cancelPendingSkip?.();
         scrubberThumb.classList.remove('fading');
         scrubberThumb.removeAttribute('hidden');
         syncThumbGeometry();
-        setThumbAngle(position.angle);
+        setThumbAngle(angle);
+        return gesture.startTime;
+    };
+
+    modeLabel.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+    scrubberShell.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || !e.isPrimary || press) return;
+        const position = wheelPosition(scrubberShell, e);
+        suppressWheelClick = position.getZone() === 'wheel';
+        if (!suppressWheelClick) return;
+        e.stopPropagation();
+        // Keep capture on the original target. Transferring it mid-drag would
+        // bubble lostpointercapture from the button and cancel the gesture.
+        const owner = e.target instanceof HTMLButtonElement ? e.target : scrubberShell;
+        owner.setPointerCapture(e.pointerId);
+        const gesture = deps.getScrubGesture();
+        press = {down: e, owner, startAngle: position.angle, gesture};
+        if (owner === scrubberShell && gesture) press.previewTime = beginPreview(gesture, position.angle);
     });
 
-    scrubberShell.addEventListener('pointermove', (e) => {
-        if (!scrub || e.pointerId !== scrub.pointerId) return;
-        if (!scrub.gesture.isCurrent()) {
+    /** Use the press angle even on the first move across the threshold. */
+    const updatePreview = (e: PointerEvent): void => {
+        if (!press || e.pointerId !== press.down.pointerId) return;
+        const {down, gesture, startAngle} = press;
+        if (press.previewTime === undefined && Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) < EDGE_DRAG_PX) return;
+        if (!gesture?.isCurrent()) {
             endScrub(e.pointerId);
             return;
         }
+        press.previewTime ??= beginPreview(gesture, startAngle);
         const duration = deps.getDuration();
         if (duration === undefined) return;
         const { angle: rawAngle } = wheelPosition(scrubberShell, e);
         // Keep the conversion order: at exactly half a turn, rounding decides
         // which way the drag wraps and can change the seek by 216 seconds.
-        const lastDelta = (scrub.previewTime - scrub.gesture.startTime) / 216 * Math.PI * 2;
-        const baseAngleDelta = rawAngle - scrub.startAngle;
+        const lastDelta = (press.previewTime - gesture.startTime) / 216 * Math.PI * 2;
+        const baseAngleDelta = rawAngle - startAngle;
         const angleDelta = baseAngleDelta + Math.round((lastDelta - baseAngleDelta) / (Math.PI * 2)) * Math.PI * 2;
-        const desiredTime = scrub.gesture.startTime + (angleDelta / (Math.PI * 2)) * 216;
-        scrub.previewTime = Math.max(0, Math.min(duration, desiredTime));
-        scrubberTime.textContent = `${timeString(scrub.previewTime)} / ${timeString(duration)}`;
-        setThumbAngle(scrub.startAngle + (scrub.previewTime - scrub.gesture.startTime) / 216 * Math.PI * 2);
-    });
+        const desiredTime = gesture.startTime + (angleDelta / (Math.PI * 2)) * 216;
+        press.previewTime = Math.max(0, Math.min(duration, desiredTime));
+        scrubberTime.textContent = `${timeString(press.previewTime)} / ${timeString(duration)}`;
+        setThumbAngle(startAngle + (press.previewTime - gesture.startTime) / 216 * Math.PI * 2);
+    };
+    scrubberShell.addEventListener('pointermove', updatePreview);
 
     scrubberShell.addEventListener('pointerup', (e) => {
-        if (!scrub || e.pointerId !== scrub.pointerId) return;
-        actionRevision++;
-        scrub.gesture.commitScrubIfCurrent(scrub.previewTime);
+        // The final sample may be the first one beyond the tap tolerance.
+        if (press?.previewTime === undefined) updatePreview(e);
+        if (!press || e.pointerId !== press.down.pointerId) return;
+        if (press.previewTime === undefined) {
+            suppressWheelClick = press.owner === scrubberShell || press.gesture?.isCurrent() === false;
+        } else {
+            actionRevision++;
+            press.gesture?.commitScrubIfCurrent(press.previewTime);
+        }
         endScrub(e.pointerId);
     });
     scrubberShell.addEventListener('pointercancel', (e) => endScrub(e.pointerId));
@@ -515,6 +547,6 @@ export function createPlaybackUi(deps: PlaybackUiDeps): PlaybackUiController {
         collapseAfterStop() { setExpanded(false, 'automatic'); },
         resizeDrawer,
         isExpanded,
-        isScrubbing: () => scrub !== undefined,
+        isScrubbing: () => press?.previewTime !== undefined,
     };
 }

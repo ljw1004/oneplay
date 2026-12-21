@@ -1639,6 +1639,9 @@ private final class HeldDemoCatalog: URLProtocol {
             // Release omits the developer audition capability. The user's Debug switch still shows the rails.
             delete native.state.debugPlayback;
             document.getElementById('status').hidden = true;
+            // This fixture skips library installation, which normally reveals both views.
+            document.getElementById('tree-container').hidden = false;
+            document.getElementById('footer').hidden = false;
             window.followedRows = [];
             const drawer = attachNativePlayback(native,document.getElementById('footer'),
                 (info, advanced) => { if (advanced) window.followedRows.push(info.track.at(-1)); },()=>{},()=>{});
@@ -1698,6 +1701,25 @@ private final class HeldDemoCatalog: URLProtocol {
         cachedOpening.lifetime = .keepAlways
         add(cachedOpening)
         XCTAssertTrue(TestAudioCDN.fixture.withLock { $0.paths.contains("/B/2") })
+        #if DEBUG
+        // Cycle through the actual WebKit control with the successor already warm.
+        let playingGraph = try XCTUnwrap(player.engineForTesting)
+        _ = try await page.evaluateJavaScript("window.spinnerSeen = false")
+        for mode in ["repeat", "shuffle", "one", "timer", "all"] {
+            _ = try await page.callAsyncJavaScript("""
+                const label = document.querySelector('.mode-label');
+                const rect = label.getBoundingClientRect();
+                const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+                if (hit !== label) throw Error('Mode label is hidden or covered');
+                hit.click();
+                """, arguments: [:], in: nil, contentWorld: .page)
+            try await waitForUI("document.querySelector('.mode-label').textContent === '\(mode)'")
+            XCTAssertTrue(playingGraph === player.engineForTesting)
+            XCTAssertEqual(player.snapshot["item"] as? String, item)
+        }
+        let flashed = try await page.evaluateJavaScript("window.spinnerSeen")
+        XCTAssertEqual(flashed as? Bool, false)
+        #endif
         _ = try await page.evaluateJavaScript("window.spinnerSeen = false")
         let beforeSkip = try XCTUnwrap(player.snapshot["position"] as? Double)
         _ = try await page.evaluateJavaScript("document.querySelector('.scrubber-edge-button.top').click()")

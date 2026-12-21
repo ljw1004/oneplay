@@ -158,6 +158,8 @@
 
 ## Media playback and MediaSession
 
+- A stable track ID and elapsed time can hide a decoder restart. Check graph identity and compare captured samples with a no-edit pass through the last audible frame. A tap on a discarded node cannot measure the replacement gap. A source tap also ends upstream of the device, so check the physical route separately. [M27 measurements](music/ai/PLAN-M27-modes.md#implementation-and-evidence)
+
 - A complete indexed download counts as available offline. Preserve its filename suffix on disk. A real MP3 with 419,201 bytes before its first frame exposed why asking a decoder to approve a temporary download rejects valid files.
 
 - An exact-duration query can turn a streaming MP3 open into a full-file scan. Test cached startup with an unindexed file and withhold every middle byte until audio plays. Indexed synthetic files miss this failure. [Phone trace and decoder measurements](music/ai/AUDIO-FETCHING.md#build-28-cellular-next-on-an-unindexed-mp3)
@@ -197,6 +199,8 @@
 - **If test state is user-dependent, add deterministic data hooks instead of assuming empty real accounts.**
 
 ## Testing and Playwright practice
+
+- WebKit’s JavaScript `.click()` can activate an invisible button. A test that bypasses library startup must reveal the tree and footer as startup would. Check the button’s center with `document.elementFromPoint` and inspect the device screenshot. The first [mode cycle test](music/ios/Tests/AccountTests.swift#L1566) passed against a blank blue screen.
 
 - **Match validation to the change.** Pick the smallest set of checks expected to catch its regressions. For build metadata, inspect the produced artifacts and check the displayed value if it changed. Broaden the run when the change affects shared behavior or a focused check gives a concrete reason.
 - **Reproduce the user's starting state.** For a refresh bug on a returning device, seed the old response and index, then use the same Refresh button. A fresh sign-in exercises first-time indexing and can hide the failure.

@@ -118,7 +118,7 @@ final class NativePlayback: @unchecked Sendable {
     private let destination: URL
     private let diagnostics: NativeDiagnostics?
     private let lookup: Lookup
-    private let worker = DispatchQueue(label: "me.unto.oneplay.music.decode", qos: .default)
+    private let worker = DispatchQueue(label: "me.unto.oneplay.music.decode", qos: .userInitiated)
     private let lock = NSLock()
     // Activation and release run on the serial decoder. A system deactivation also
     // clears ownership under the player lock, before issuing a resumption recommendation.
@@ -560,7 +560,7 @@ final class NativePlayback: @unchecked Sendable {
         if action == "cycleMode" {
             let next = mode.following
             guard configure(run, mode: next, item: item) else { return .failure(.ignored) }
-            armTimer(playing: active?.wantsPlay == true)
+            rearmAfterPolicyChange(run)
             return .success(nil)
         }
         let result: PlaybackRun.CommandChange
@@ -577,13 +577,13 @@ final class NativePlayback: @unchecked Sendable {
                        seekItem: restart.seekItem, duration: restart.duration, admitted: restart.admitted, budget: run.budget, issuedAt: issuedAt)
         }
         if fencedRevision != nil { continueAfterFence = result.playing }
-        if !automaticResume || deadline == nil { armTimer(playing: result.playing) }
+        if !automaticResume || deadline == nil || mode != .timer || timerSetting == "end-of-track" { armTimer(playing: result.playing) }
         let play = action == "play" ? PlayAdmission(session: session, targetRevision: targetRevision, naturalStopID: result.stopID) : nil
         return .success(play)
     }
 
-    /// A compatible revision keeps the decoder, node and prepared bytes. Only a different
-    /// immediate audio decision needs the existing stop-and-seek path to retract submitted PCM.
+    /// Revisions affect only future audio. Only a completed, fenced run may need a new
+    /// decoder here, starting its successor when a committed revision allows it.
     @discardableResult private func configure(_ run: PlaybackRun, mode newMode: QueueMode, item: String? = nil, resumeAtBoundary: Bool = false) -> Bool {
         let updated = run.configure(catalog: catalog, canonical: playableOrder, mode: newMode,
             nextPolicy: nextPolicy(for: newMode), item: item, blocked: blocked, resumeAtBoundary: resumeAtBoundary)
@@ -607,7 +607,7 @@ final class NativePlayback: @unchecked Sendable {
     func fence(session expected: String, revision next: Int) {
         lock.withLock {
             guard session == expected, next > revision, let run = active else { return }
-            if fencedRevision == nil { continueAfterFence = run.wantsPlay && nextPolicy(for: mode) == .automatic }
+            if fencedRevision == nil { continueAfterFence = run.wantsPlay }
             structureDirty = true
             defer { saveCheckpoint() }
             fencedRevision = next
@@ -684,6 +684,15 @@ final class NativePlayback: @unchecked Sendable {
         return true
     }
 
+    /// An interruption preserves the original cutoff for automatic resume. A
+    /// deferred EOF can still have play intent, but an expired one cannot regain
+    /// permission just because a mode edit clears or replaces its timer.
+    private func rearmAfterPolicyChange(_ run: PlaybackRun) {
+        guard interruptedItem == nil else { return }
+        if let deadline, .now >= deadline { continueAfterFence = false }
+        armTimer(playing: run.wantsPlay || (continueAfterFence && run.awaitingRevision))
+    }
+
     /// A session deadline survives automatic joins and absence of the web document.
     private func armTimer(playing: Bool) {
         timerGeneration += 1
@@ -699,6 +708,7 @@ final class NativePlayback: @unchecked Sendable {
             guard let self else { return }
             self.lock.withLock {
                 guard generation == self.timerGeneration else { return }
+                self.continueAfterFence = false
                 self.active?.checkDeadline()
             }
         }
@@ -713,9 +723,7 @@ final class NativePlayback: @unchecked Sendable {
             defer { saveCheckpoint() }
             guard mode == .timer, let run = active else { return }
             configure(run, mode: mode)
-            // An interruption preserves the cutoff already promised to the listener.
-            // The changed setting governs the next user-initiated Play.
-            if interruptedItem == nil { armTimer(playing: active?.wantsPlay == true) }
+            rearmAfterPolicyChange(run)
         }
     }
 
@@ -732,7 +740,12 @@ final class NativePlayback: @unchecked Sendable {
     @discardableResult func handleOutputChange(_ change: OutputChange) -> Bool {
         lock.withLock {
             switch change {
-            case .interruption, .servicesReset: ownsAudioSession = false
+            case .interruption, .servicesReset:
+                ownsAudioSession = false
+                continueAfterFence = false
+            case .routeDisconnected:
+                // Also applies when the last frame has already left the graph.
+                continueAfterFence = false
             default: break
             }
             guard let run = active else { return false }
@@ -747,11 +760,9 @@ final class NativePlayback: @unchecked Sendable {
             case .interruption(let mayResume):
                 if mayResume && !point.paused { interruptedItem = point.seekItem }
                 if !mayResume { armTimer(playing: false) }
-                continueAfterFence = false
                 paused = true
             case .servicesReset, .routeDisconnected:
                 armTimer(playing: false)
-                continueAfterFence = false
                 paused = true
             case .parkPaused, .configuration: paused = point.paused
             }
@@ -832,10 +843,15 @@ private final class PlaybackRun: @unchecked Sendable {
     private let admitted: MediaLocation?
     private let signalChange: @Sendable (Bool) -> Void
     private var sources = [MediaRanges]()
-    private weak var preparingWindow: MediaRanges.SuccessorWindow?
+    private let preparationQueue = DispatchQueue(label: "me.unto.oneplay.music.prepare", qos: .userInitiated)
+    private var preparation: Preparation?
+    private var inputSerial = 0
+    private var tail: (count: Int, trimmed: Bool)?
+    private var currentBytes: Int64 = 0
     private var message = "Preparing playback"
     fileprivate let engine = AVAudioEngine()
-    private let node = AVAudioPlayerNode()
+    private let output = PCMOutput()
+    private var node: AVAudioSourceNode?
     private let rate = 44_100
     private var scheduled: Int64 = 0
     #if DEBUG
@@ -856,11 +872,8 @@ private final class PlaybackRun: @unchecked Sendable {
     private var cachedStarts = Set<Int>()
     private var requiredInput = 0
     private var waitingInputs = Set<Int>()
-    private var lastFrame: Int64 = 0
     private var graphStarted = false
     private var started = false
-    private var drainingFinal = false
-    private var lastPlayed: DispatchGroup?
 
     /// The two anchors cover the currently audible item and an already scheduled successor.
     /// A snapshot crosses the join at the render clock even if the worker has not woken up yet.
@@ -884,24 +897,19 @@ private final class PlaybackRun: @unchecked Sendable {
     private var naturalStopID: Int
     private var deferredNaturalEnd = false
 
-    private func audibleAnchor(at frame: Int64) -> Anchor {
-        if let successor, frame > successor.nodeFrame { return successor }
+    /// The render claim is visible before the decoder worker wakes and promotes B.
+    private var audibleAnchor: Anchor {
+        if let successor, output.claimed { return successor }
         return anchor
     }
 
-    /// AVAudioPlayerNode may drop its clock mapping while paused. Remember the last rendered frame.
-    private func renderedFrame() -> Int64 {
-        if started && !paused, let time = node.lastRenderTime, let mapped = node.playerTime(forNodeTime: time) {
-            lastFrame = max(lastFrame, mapped.sampleTime)
-        }
-        return lastFrame
-    }
+    private var clock: Int64 { output.position }
 
     /// Cursor, successor, clock and length must all describe the same side of a render boundary.
     func persistenceAnchor() -> (cursor: PlayCursor, next: PlayCursor?, item: String, seconds: Double, duration: MP3RangeDecoder.Length, atEnd: Bool)? {
         lock.withLock {
-            let frame = min(renderedFrame(), scheduled)
-            let entry = audibleAnchor(at: frame)
+            let frame = clock
+            let entry = audibleAnchor
             if entry.cursor.held != nil && terminal == "ended" { return nil }
             let seconds = started ? Double(entry.fileFrame + max(0, frame - entry.nodeFrame)) / Double(rate) : lastPosition
             return (entry.cursor, entry.next, entry.item, terminal == "ended" ? 0 : seconds, entry.duration, startsAtEnd && terminal == nil)
@@ -912,7 +920,7 @@ private final class PlaybackRun: @unchecked Sendable {
     /// returned reader runs off the playback worker and never changes its byte cursor.
     func artworkReader(for item: String) -> NowPlayingArtwork.ReadPrefix? {
         lock.withLock {
-            let entry = audibleAnchor(at: min(renderedFrame(), scheduled))
+            let entry = audibleAnchor
             guard item == entry.item else { return nil }
             let track = tracks[entry.index]
             guard let file = entry.streamedFile else {
@@ -938,16 +946,16 @@ private final class PlaybackRun: @unchecked Sendable {
     func snapshot(lookups: [IndexedTrack]?, pinSizes: [String: Int]) -> [String: Any] {
         lock.withLock {
             expireIfDue()
-            let rendered = renderedFrame()
-            let frame = min(rendered, scheduled)
-            let entry = audibleAnchor(at: frame)
+            let frame = clock
+            let entry = audibleAnchor
             let track = tracks[entry.index]
             guard let path = track.path, entry.cursor.held == nil || terminal != "ended" else {
                 return ["naturalStopID": naturalStopID]
             }
-            let needsPCM = !started || rendered >= scheduled
-            let playing = !needsPCM && engine.isRunning && node.isPlaying
-            let showWait = needsPCM && waitingInputs.contains(requiredInput) && !cachedStarts.contains(requiredInput)
+            let needsPCM = !started || frame >= scheduled
+            let playing = (!needsPCM || output.claimed) && engine.isRunning
+            let input = tail != nil && nextPolicy == .automatic ? preparation?.input ?? requiredInput : requiredInput
+            let showWait = needsPCM && waitingInputs.contains(input) && !cachedStarts.contains(input)
             let state = terminal ?? (paused ? "paused" : playing ? "playing" : showWait ? "buffering" : "positioning")
             let seconds = started ? Double(entry.fileFrame + max(0, frame - entry.nodeFrame)) / Double(rate) : lastPosition
             var result: [String: Any] = ["item": entry.item, "advanced": entry.advanced, "title": track.title ?? path.last ?? "", "key": track.key ?? track.itemId, "path": path, "state": state,
@@ -1008,7 +1016,8 @@ private final class PlaybackRun: @unchecked Sendable {
     }
 
     var shouldContinueAfterUnreadable: Bool { lock.withLock { !paused } }
-    var wantsPlay: Bool { lock.withLock { !paused && terminal == nil } }
+    var wantsPlay: Bool { lock.withLock { !paused && terminal == nil && !output.ended } }
+    var awaitingRevision: Bool { lock.withLock { observeEndLocked(); return deferredNaturalEnd } }
     var status: String {
         lock.withLock {
             started && clock >= scheduled ? "Waiting for audio. " + message : message
@@ -1018,77 +1027,85 @@ private final class PlaybackRun: @unchecked Sendable {
     enum Position: Equatable { case seconds(Double), end }
     typealias Point = (cursor: PlayCursor, position: Position, paused: Bool, seekItem: String?, duration: MP3RangeDecoder.Length, admitted: MediaLocation?, advanced: Bool)
 
-    /// Reconcile against the render anchor while excluding buffer submission. An unchanged
-    /// prepared edge keeps playing even when the rest of the order changes under it.
+    /// A mode change can replace the pending join without touching A. The callback
+    /// never takes this lock, so withdrawal must also win against its atomic claim.
     func configure(catalog: [IndexedTrack], canonical: [Int], mode nextMode: QueueMode, nextPolicy policy: NextPolicy,
                    item: String?, blocked: (String) -> Bool, resumeAtBoundary: Bool) -> (applied: Bool, revoked: Bool, restart: Point?) {
         lock.withLock {
             expireIfDue()
-            var frozeNode = false
-            defer { if frozeNode && !cancelled && !paused { try? node.playAudio() } }
             while true {
-                let frame = min(renderedFrame(), scheduled)
-                var entry = audibleAnchor(at: frame)
+                observeEndLocked()
+                let pending = output.claimed ? successor : nil
+                let promoted = pending != nil
+                var entry = pending ?? anchor
                 guard item == nil || item == entry.item else { return (false, false, nil) }
-                let current = entry.index
-                if blocked(catalog[current].sourceRootKey ?? "") {
+                if blocked(catalog[entry.index].sourceRootKey ?? "") {
                     cancelLocked()
                     return (true, true, nil)
                 }
                 let cursor = entry.cursor.revised(for: canonical, from: mode, to: nextMode)
-                // A pass-edge Shuffle choice belongs to the prepared occurrence. A path edit
-                // keeps that choice instead of drawing again against the same pass.
+                // A path edit keeps an already drawn Shuffle boundary.
                 let preserve = nextMode == mode && cursor.order == entry.cursor.order
                 let next = preserve ? entry.next : cursor.neighbor(1, mode: nextMode)
-                let priorTarget = nextPolicy == .fenced ? nil : entry.next?.index
-                let nextTarget = policy == .fenced ? nil : next?.index
-                let changed = priorTarget != nextTarget || (nextTarget != nil && policy != nextPolicy)
-                if changed && started && !paused && terminal == nil && !frozeNode {
-                    _ = renderedFrame()
-                    node.pause()
-                    frozeNode = true
-                    // Hardware can cross the boundary during a large order comparison.
-                    // Resolve it again with output stationary before withdrawing any PCM.
-                    continue
-                }
+                let changed = policy != nextPolicy || entry.next?.index != next?.index
+                if !promoted && changed && terminal == nil && tail != nil {
+                    // A lost claim belongs to the old policy. Observe it before
+                    // changing mode, including a stop that preceded a queue fence.
+                    guard publishJoinLocked(policy: policy, next: next, newMode: nextMode) else { continue }
+                } else if !promoted && successor != nil && output.claimed { continue }
+                let fencedEnd = deferredNaturalEnd
+
                 tracks = catalog
                 mode = nextMode
                 nextPolicy = policy
                 entry.cursor = cursor
                 entry.next = next
-                if entry.item == anchor.item {
+                if promoted { successor = entry }
+                else {
                     anchor = entry
-                    if var pending = successor, let next, pending.index == next.index {
+                    if !changed, var pending = successor, let next, pending.index == next.index {
                         pending.cursor = next
                         if !preserve { pending.next = next.neighbor(1, mode: nextMode) }
                         successor = pending
                     }
-                } else { successor = entry }
-                if resumeAtBoundary && policy == .automatic && !paused && (terminal == "ended" || (drainingFinal && frame >= scheduled)), let next {
+                }
+                if resumeAtBoundary && fencedEnd && policy == .automatic && !paused, let next {
                     cancelLocked()
                     return (true, false, (next, .seconds(0), false, nil, .unknown, nil, true))
                 }
                 if deferredNaturalEnd && policy != .fenced { recordNaturalEnd() }
-                if !changed || terminal != nil || startsAtEnd { return (true, false, nil) }
-                let seconds = started ? Double(entry.fileFrame + max(0, frame - entry.nodeFrame)) / Double(rate) : lastPosition
-                let location = sources.last { $0.occurrence == current + 1 }?.admission ?? (current == startIndex ? admitted : nil)
-                cancelLocked()
-                return (true, false, (cursor, .seconds(seconds), paused, entry.item, entry.duration, location, entry.advanced))
+                if !promoted && changed && started && !cancelled && terminal == nil && !output.ended {
+                    refreshPreparationLocked()
+                }
+                return (true, false, nil)
             }
         }
     }
 
-    func setDeadline(_ value: ContinuousClock.Instant?) { lock.withLock { deadline = value } }
+    func setDeadline(_ value: ContinuousClock.Instant?) {
+        lock.withLock { deadline = value; output.setDeadline(value) }
+    }
+
     func checkDeadline() { lock.withLock { expireIfDue() } }
 
-    /// Called under the render lock, including just before buffer submission. Expiry does
-    /// not depend on when the system schedules the sleeper or the next web-view sample.
+    /// A rendered stop belongs to the policy in force at the claim. Physical
+    /// presentation can take longer, especially on a wireless route.
+    private func observeEndLocked() {
+        guard output.ended, terminal == nil else { return }
+        terminal = "ended"
+        recordNaturalEnd()
+        signalChange(false)
+    }
+
+    /// Freeze before deciding whether expiry or a natural stop won the last frame.
     private func expireIfDue() {
+        observeEndLocked()
         guard let deadline, .now >= deadline else { return }
         self.deadline = nil
         guard !paused, !cancelled, terminal == nil else { return }
-        _ = renderedFrame()
-        if started { node.pause() }
+        output.setPaused(true)
+        observeEndLocked()
+        guard terminal == nil else { return }
         paused = true
         playbackChanged.signal()
         naturalStopID += 1
@@ -1106,9 +1123,14 @@ private final class PlaybackRun: @unchecked Sendable {
     /// Sample and stop the touched occurrence in one critical section, before its successor can be scheduled.
     func apply(_ command: String, item expected: String?, seconds: Double?, interruptedItem: String?, offlineKeys: Set<String>?, resumeBefore: ContinuousClock.Instant?) throws -> Result<CommandChange, NativePlayback.CommandDecline> {
         try lock.withLock {
+            // Only transport may stop the callback. Recheck an item-qualified
+            // command after excluding a handoff, including a stale wheel release.
+            guard expected == nil || expected == audibleAnchor.item else { return .failure(.ignored) }
+            output.setPaused(true)
+            defer { if !cancelled && !paused { output.setPaused(false) } }
             expireIfDue()
-            let frame = min(renderedFrame(), scheduled)
-            let entry = audibleAnchor(at: frame)
+            let frame = clock
+            let entry = audibleAnchor
             // A failed or naturally ended run remains controllable after its preparation
             // worker has been cancelled. An explicit Stop/replacement removes the run.
             let item = entry.item
@@ -1161,17 +1183,14 @@ private final class PlaybackRun: @unchecked Sendable {
                 cancelLocked()
                 return .success(((next, .seconds(0), false, nil, .unknown, action == "previous" ? nil : admission(next.index), action == "next"), true, naturalStopID))
             case "pause", "play":
+                if action == "pause", deferredNaturalEnd { return .success((nil, false, naturalStopID)) }
                 if terminal == nil {
                     let willPause = action == "pause"
                     if paused != willPause {
                         playbackChanged.signal()
-                        if !willPause { preparingWindow?.changed.signal() }
+                        if !willPause { preparation?.window.changed.signal() }
                     }
-                    if willPause { _ = renderedFrame() }
                     paused = willPause
-                    if started {
-                        if paused { node.pause() } else if !node.isPlaying { try node.playAudio() }
-                    }
                     return .success((nil, !paused, naturalStopID))
                 }
                 guard action == "play" else { return .failure(.ignored) }
@@ -1197,8 +1216,11 @@ private final class PlaybackRun: @unchecked Sendable {
                 guard paused && graphStarted else { return nil }
             case .servicesReset: break // Every audio object predating the reset is invalid.
             }
-            let frame = min(renderedFrame(), scheduled)
-            let entry = audibleAnchor(at: frame)
+            output.setPaused(true)
+            observeEndLocked()
+            guard terminal == nil else { return nil }
+            let frame = clock
+            let entry = audibleAnchor
             let seconds = started ? Double(entry.fileFrame + max(0, frame - entry.nodeFrame)) / Double(rate) : lastPosition
             let location = sources.last { $0.occurrence == entry.index + 1 }?.admission ?? (entry.index == startIndex ? admitted : nil)
             cancelLocked()
@@ -1213,20 +1235,21 @@ private final class PlaybackRun: @unchecked Sendable {
     /// The item comparison and the stop share the same critical section as successor scheduling.
     private func cancelLocked() {
         guard !cancelled else { return }
+        output.setPaused(true)
+        observeEndLocked()
         cancelled = true
         playbackChanged.signal()
-        preparingWindow?.changed.signal()
+        preparation?.window.changed.signal()
         sources.forEach { $0.cancel() }
-        if started { _ = renderedFrame(); node.stop() }
+        preparation?.demand.signal()
     }
 
     private func report(_ text: String, terminal state: String? = nil) {
         lock.withLock {
             message = text
             terminal = state
-            // A finished footer has no decoder. Explicit cancellation may be handing a
-            // descriptor to its replacement in the caller's seek/next critical section.
-            if state != nil && (!cancelled || state == "error" || state == "unavailable") { pinLeases.removeAll() }
+            // The caller may still be carrying a descriptor across an explicit seek.
+            if state != nil && (!cancelled || output.ended || state == "error" || state == "unavailable") { pinLeases.removeAll() }
         }
         if state != nil { signalChange(false) }
         log.notice("\(text, privacy: .public)")
@@ -1235,8 +1258,8 @@ private final class PlaybackRun: @unchecked Sendable {
     private var isCancelled: Bool { lock.withLock { cancelled } }
 
     /// Each worker owns its lookup, including when a successor is preparing during a demand renewal.
-    private func resolve(_ track: IndexedTrack, _ request: MediaLookup, delay: Int = 0) -> PlaybackResult<MediaLocation> {
-        guard !isCancelled else { return .failure(.cancelled) }
+    private func resolve(_ track: IndexedTrack, _ request: MediaLookup, input: Int, delay: Int = 0) -> PlaybackResult<MediaLocation> {
+        guard owns(input) else { return .failure(.cancelled) }
         let reply = WorkerReply<MediaLocation, NativeAccountError>()
         let task = Task { [lookup] in
             do {
@@ -1250,12 +1273,12 @@ private final class PlaybackRun: @unchecked Sendable {
                     case .success(let media):
                         self.log.info("Media lookup including auth durationMs=\(Int((ProcessInfo.processInfo.systemUptime-begin)*1000))")
                         if delay > 0 { try await ContinuousClock().sleep(until: release) }
-                        if retrying { self.lock.withLock { if !self.cancelled { self.diagnostics?.record("Playback metadata lookup recovered") } } }
+                        if retrying { self.lock.withLock { if self.ownsLocked(input) { self.diagnostics?.record("Playback metadata lookup recovered") } } }
                         reply.finish(.success(media))
                         return
                     case .failure(let error) where error.retryable:
                         if !retrying {
-                            self.lock.withLock { if !self.cancelled { self.diagnostics?.record("Playback metadata lookup transient; retrying") } }
+                            self.lock.withLock { if self.ownsLocked(input) { self.diagnostics?.record("Playback metadata lookup transient; retrying") } }
                             retrying = true
                         }
                         try await Task.sleep(for: .seconds(2))
@@ -1268,9 +1291,9 @@ private final class PlaybackRun: @unchecked Sendable {
         }
         defer { task.cancel() }
         while reply.ready.wait(timeout: .now() + 0.1) == .timedOut {
-            if isCancelled { return .failure(.cancelled) }
+            if !owns(input) { return .failure(.cancelled) }
         }
-        guard !isCancelled else { return .failure(.cancelled) }
+        guard owns(input) else { return .failure(.cancelled) }
         return reply.result.mapError { error in
             if error == .forbidden || error == .wrongAccount {
                 lock.withLock {
@@ -1290,16 +1313,17 @@ private final class PlaybackRun: @unchecked Sendable {
         }
     }
 
-    private var clock: Int64 {
-        guard let time = node.lastRenderTime, let playerTime = node.playerTime(forNodeTime: time) else { return 0 }
-        return playerTime.sampleTime
+    private func ownsLocked(_ input: Int) -> Bool {
+        !cancelled && (requiredInput == input || preparation?.input == input)
     }
+
+    private func owns(_ input: Int) -> Bool { lock.withLock { ownsLocked(input) } }
 
     /// Wait toward the render target. Recheck the clock after every wake because output can pause or stop.
     private func wait(until target: Int64) -> PlaybackFailure? {
         var stoppedSince: ContinuousClock.Instant?
         while true {
-            let (remaining, isPaused, stopped) = lock.withLock { (target - renderedFrame(), paused, cancelled) }
+            let (remaining, isPaused, stopped) = lock.withLock { (target - clock, paused, cancelled) }
             if stopped { return .cancelled }
             guard remaining > 0 else { return nil }
             if isPaused {
@@ -1319,92 +1343,172 @@ private final class PlaybackRun: @unchecked Sendable {
     /// The graph may stop before iOS delivers its lifecycle notification. Bound the wait
     /// for an unexplained output failure while allowing an intentional pause to last indefinitely.
     private func checkOutput(_ stoppedSince: inout ContinuousClock.Instant?) -> PlaybackFailure? {
-        if lock.withLock({ paused || (engine.isRunning && node.isPlaying) }) { stoppedSince = nil }
+        if lock.withLock({ paused || (engine.isRunning && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) &- output.lastRender < 1_000_000_000) }) { stoppedSince = nil }
         else if let since = stoppedSince {
             if since.duration(to: .now) > .seconds(2) { return .failed("Audio output interrupted") }
         } else { stoppedSince = .now }
         return nil
     }
 
-    /// Advance the schedule clock through starvation once. The decoder stays at its first missing frame.
-    private func enqueue(_ pcm: AVAudioPCMBuffer, frames: Range<Int>, incoming: (file: MediaPool.File?, duration: MP3RangeDecoder.Length)? = nil) -> PlaybackResult<Int64> {
-        guard !frames.isEmpty else { return .success(scheduled) }
-        let part: AVAudioPCMBuffer
-        if frames == 0..<Int(pcm.frameLength) { part = pcm }
-        else {
-            guard let slice = AVAudioPCMBuffer(pcmFormat: pcm.format, frameCapacity: UInt32(frames.count)) else {
-                return .failure(.failed("Cannot allocate PCM slice"))
-            }
-            slice.frameLength = UInt32(frames.count)
-            for channel in 0..<Int(pcm.format.channelCount) {
-                slice.floatChannelData![channel].update(from: pcm.floatChannelData![channel] + frames.lowerBound, count: frames.count)
-            }
-            part = slice
+    /// The serial preparation queue owns decoding and wire accounting. The run lock
+    /// owns membership. A replacement gets a new input even if it is the same file.
+    private final class Preparation: @unchecked Sendable {
+        let index: Int
+        let input: Int
+        let window: MediaRanges.SuccessorWindow
+        let demand = DispatchSemaphore(value: 0)
+        var requested = false
+        var copied = false
+        var source: MediaRanges?
+        var result: PlaybackResult<(MP3RangeDecoder, Chunk)>?
+        init(index: Int, input: Int, window: MediaRanges.SuccessorWindow) {
+            self.index = index
+            self.input = input
+            self.window = window
         }
-        return lock.withLock {
-            if cancelled { return .failure(.cancelled) }
+    }
+
+    /// Use the current render position rather than the decoder's buffered end.
+    private func byteCursorLocked() -> Int64? {
+        let frame = clock
+        guard !paused, anchor.duration.frames > 0, scheduled-frame >= Int64(3*rate) else { return nil }
+        let elapsed = anchor.fileFrame + max(0, frame - anchor.nodeFrame)
+        let fraction = min(1, Double(elapsed) / Double(anchor.duration.frames))
+        return Int64(exactly: (Double(currentBytes) * fraction).rounded(.down)) ?? currentBytes
+    }
+
+    /// Caller has withdrawn any stale render offer. Never wait for its worker while
+    /// holding the run lock or while feeding A. All speculative transfers remain serial.
+    private func refreshPreparationLocked() {
+        let next = nextPolicy == .fenced ? nil : anchor.next?.index
+        if let old = preparation, old.index != next || (old.requested && nextPolicy != .automatic) {
+            preparation = nil
+            waitingInputs.remove(old.input)
+            cachedStarts.remove(old.input)
+            old.window.changed.signal()
+            old.demand.signal()
+            if let source = old.source {
+                source.cancel()
+                sources.removeAll { $0 === source }
+                preparationQueue.async { source.cancelAndDrain() }
+            }
+            pinLeases = pinLeases.filter { $0.key == tracks[anchor.index].fileKey }
+        }
+        if let next, preparation == nil, !output.ended {
+            inputSerial += 1
+            let track = tracks[next]
+            let window = MediaRanges.SuccessorWindow { [weak self] in
+                guard let self else { return 0 }
+                return self.lock.withLock {
+                    guard let cursor = self.byteCursorLocked() else { return 0 }
+                    let spill = self.nextPolicy == .automatic ? MediaRanges.wifiWindow - (self.currentBytes - cursor) : 0
+                    return max(MediaRanges.openingPrefix, spill)
+                }
+            }
+            let job = Preparation(index: next, input: inputSerial, window: window)
+            preparation = job
+            preparationQueue.async { [self] in
+                guard owns(job.input) else { return }
+                let opened = open(track, ordinal: next + 1, input: job.input, speculative: true,
+                                  successorWindow: window) { [weak self, weak job = job] in
+                    guard let job else { return false }
+                    job.demand.wait()
+                    return self?.owns(job.input) == true
+                }
+                let result = opened.flatMap { _, decoder in
+                    decode(decoder, from: 0, seconds: 12).map { (decoder, $0) }
+                }
+                lock.withLock {
+                    guard !cancelled, preparation === job else { return }
+                    job.result = result
+                    publishJoinLocked(policy: nextPolicy, next: anchor.next)
+                    playbackChanged.signal()
+                }
+            }
+        }
+        preparation?.window.changed.signal()
+        if successor == nil { publishJoinLocked(policy: nextPolicy, next: anchor.next) }
+        playbackChanged.signal()
+    }
+
+    /// A's full tail is committed independently. B's prefix is still revocable
+    /// until the callback consumes it. Never overwrite a published prefix in place.
+    @discardableResult
+    private func publishJoinLocked(policy: NextPolicy, next: PlayCursor?, newMode: QueueMode? = nil) -> Bool {
+        guard let tail, terminal == nil else { return true }
+        let automatic = policy == .automatic && next != nil
+        var pending: Anchor?
+        var count = 0
+        var mix = 0
+        if let job = preparation, let next, job.index == next.index, policy != .fenced {
+            if automatic && job.window.early { job.window.releaseAtJoin() }
+            if case .success(let (decoder, head))? = job.result {
+                if !job.copied {
+                    // Only the owner of this unpublished prefix writes it. A manual
+                    // target can become automatic with a single publication later.
+                    job.copied = output.copy(head.pcm, frames: head.audible, at: scheduled)
+                    if !job.copied { job.result = .failure(.failed("Audio buffer capacity exceeded")) }
+                }
+                if automatic && job.copied {
+                    count = head.audible.count
+                    mix = tail.trimmed || head.trimmedStart ? min(tail.count, count/2) : 0
+                    pending = Anchor(cursor: next, next: next.neighbor(1, mode: newMode ?? mode), item: UUID().uuidString,
+                        advanced: true, nodeFrame: scheduled, fileFrame: Int64(head.audible.lowerBound),
+                        duration: decoder.length, streamedFile: job.source?.file)
+                }
+            }
+        }
+        guard output.publish(end: scheduled, prefix: count, mix: mix, stop: !automatic) else { return false }
+        successor = pending
+        return true
+    }
+
+    /// A full decoder chunk is immutable by the time the callback sees its end.
+    private func enqueue(_ chunk: Chunk) -> PlaybackFailure? {
+        lock.withLock {
+            if cancelled { return .cancelled }
             expireIfDue()
-            let now = clock
-            let wasWaiting = !started || now >= scheduled
-            if now > scheduled {
-                log.notice("stall frames=\(now-self.scheduled)")
-                anchor.nodeFrame += now - scheduled
-                scheduled = now
+            let wasWaiting = !started || clock >= scheduled
+            guard output.copy(chunk.pcm, frames: chunk.audible, at: scheduled) else {
+                return .failed("Audio buffer capacity exceeded")
             }
-            let start = scheduled
-            if let incoming, let cursor = anchor.next {
-                successor = Anchor(cursor: cursor, next: cursor.neighbor(1, mode: mode), item: UUID().uuidString, advanced: true, nodeFrame: start, fileFrame: Int64(frames.lowerBound), duration: incoming.duration, streamedFile: incoming.file)
-            }
-            let played = DispatchGroup()
-            played.enter()
-            node.scheduleBuffer(part, atTime: nil, options: [], completionCallbackType: .dataPlayedBack) { played.leave() }
-            lastPlayed = played
-            scheduled += Int64(part.frameLength)
-            // A decoder miss can begin while this PCM is still audible. Wake the drawer at
-            // exhaustion if the last submitted buffer played out with its input still pending.
-            played.notify(queue: .global()) { [weak self] in
-                guard let self else { return }
-                self.lock.withLock {
-                    if self.lastPlayed === played && !self.cancelled && !self.paused && self.waitingInputs.contains(self.requiredInput) {
-                        self.signalChange(false)
-                    }
-                }
-            }
-            // After the first scheduled PCM, later starvation is a fresh demand wait.
-            if !started || incoming != nil { cachedStarts.remove(requiredInput) }
+            scheduled += Int64(chunk.audible.count)
             if !started {
-                if !paused {
-                    do { try node.playAudio() } catch { return .failure(.failed("Audio output interrupted")) }
-                }
+                refreshPreparationLocked()
+                cachedStarts.remove(requiredInput)
                 started = true
                 message = "Playing track \(startIndex + 1)"
                 log.notice("Playing track \(self.startIndex + 1)")
             }
+            if chunk.final {
+                tail = (min(88, chunk.audible.count, chunk.playableCount/2), chunk.trimmedEnd)
+                publishJoinLocked(policy: nextPolicy, next: anchor.next)
+            } else { output.publish(end: scheduled) }
+            preparation?.window.changed.signal()
             if wasWaiting && !paused { signalChange(false) }
-            return .success(start)
+            return nil
         }
     }
 
-    /// Output latency can extend beyond the player-node clock. Drain the last committed buffer on
-    /// natural completion or permanent failure. User cancellation interrupts this wait immediately.
+    /// A source node has no dataPlayedBack callback. After the final render leave
+    /// the graph alive for its downstream latency and an extra hardware quantum.
     private func drainAudio() -> PlaybackFailure? {
-        if isCancelled { return .cancelled }
         guard started else { return nil }
-        var stoppedSince: ContinuousClock.Instant?
-        while lastPlayed?.wait(timeout: .now() + 0.1) == .timedOut {
-            if isCancelled { return .cancelled }
-            lock.withLock { _ = renderedFrame() }
-            if let failure = checkOutput(&stoppedSince) { return failure }
-        }
-        if isCancelled { return .cancelled }
-        // A stopped engine also completes scheduled buffers. Only rendered PCM can finish a song.
         if let failure = wait(until: scheduled) { return failure }
-        #if DEBUG
-        // The tap batches up to 4096 frames even when it is asked for 1024. Leave the render graph
-        // alive for the pending callback and a silent buffer, so the measured file includes the last sound.
-        if capturing && started { return wait(until: scheduled + 8192) }
+        #if os(iOS)
+        let quantum = AVAudioSession.sharedInstance().ioBufferDuration
+        #else
+        let quantum = 0.02
         #endif
-        return nil
+        var delay = (node?.outputPresentationLatency ?? 0) + max(0.02, 2 * quantum)
+        #if DEBUG
+        if capturing { delay = max(delay, 8192/Double(rate)) }
+        #endif
+        let finish = DispatchTime.now() + delay
+        while !isCancelled {
+            if playbackChanged.wait(timeout: finish) == .timedOut { return nil }
+        }
+        return .cancelled
     }
 
     /// Convert operational errors into safe diagnostics. Native account errors expose a bounded category.
@@ -1436,19 +1540,21 @@ private final class PlaybackRun: @unchecked Sendable {
         }
         let retiringSources = lock.withLock {
             if started {
-                let frame = min(renderedFrame(), scheduled)
-                anchor = audibleAnchor(at: frame)
+                let frame = clock
+                anchor = audibleAnchor
                 successor = nil
                 lastPosition = Double(anchor.fileFrame + max(0, frame - anchor.nodeFrame)) / Double(rate)
             }
-            node.stop()
+            cancelLocked()
+            preparation = nil
             started = false
             defer { sources.removeAll() }
             return sources
         }
         retiringSources.forEach { $0.cancelAndDrain() }
+        preparationQueue.sync {}
         #if DEBUG
-        if capturing { node.removeTap(onBus: 0) }
+        if capturing { node?.removeTap(onBus: 0) }
         #endif
         engine.stop()
         return failed
@@ -1474,6 +1580,8 @@ private final class PlaybackRun: @unchecked Sendable {
         #if DEBUG
         let opened = ProcessInfo.processInfo.systemUptime
         #endif
+        let node = output.makeNode(format: decoder.format)
+        self.node = node
         engine.attach(node)
         try engine.connectNode(node, to: engine.mainMixerNode, format: decoder.format)
         #if DEBUG
@@ -1516,6 +1624,7 @@ private final class PlaybackRun: @unchecked Sendable {
         if isCancelled { return .cancelled }
         lock.withLock {
             lastPosition = Double(firstFrame) / Double(rate)
+            output.setPaused(paused)
             anchor = Anchor(cursor: anchor.cursor, next: anchor.next, item: anchor.item, advanced: anchor.advanced, nodeFrame: 0, fileFrame: firstFrame + Int64(chunk.audible.lowerBound), duration: decoder.length, streamedFile: source?.file)
         }
         #if DEBUG
@@ -1538,16 +1647,6 @@ private final class PlaybackRun: @unchecked Sendable {
             if startedGraph { break }
             try setOutputActive(false)
         }
-        // Hardware can discard the node clock while the decoder is blocked on a network
-        // read. Keep a recent render position independently of WebKit and disk checkpoints.
-        let clockSampler = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        clockSampler.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500), leeway: .milliseconds(50))
-        clockSampler.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.lock.withLock { _ = self.renderedFrame() }
-        }
-        clockSampler.resume()
-        defer { clockSampler.cancel() }
         #if DEBUG
         let engineStarted = ProcessInfo.processInfo.systemUptime
         func ms(_ interval: Double) -> Int { Int((interval * 1000).rounded()) }
@@ -1555,217 +1654,131 @@ private final class PlaybackRun: @unchecked Sendable {
         #endif
         var nextFrame = firstFrame + Int64(chunk.pcm.frameLength)
         var ordinal = startIndex + 1
-        var successorFailed = false
+        /// A and B advance independently. Only a render claim lets the worker move
+        /// B's decoder into the foreground. Until then an edit can replace the job.
         func render() -> PlaybackFailure? {
+            lock.withLock { currentBytes = source?.file.size ?? 0 }
+            if let failure = enqueue(chunk) { return failure }
             while true {
-                // The same worker supplies early manual Next and the natural join. It never schedules output.
-                let prepared = WorkerReply<(MediaRanges?, MP3RangeDecoder, Chunk), PlaybackFailure>()
-                let demandAllowed = DispatchSemaphore(value: 0)
-                var atJoin = false
-                let currentBytes = source?.file.size ?? 0
-                // The audible clock, not the decoder's queued end or its most recent MP3 metadata probe.
-                let byteCursor = { [self] () -> Int64? in
-                    lock.withLock {
-                        let frame = renderedFrame()
-                        guard !paused, anchor.duration.frames > 0, scheduled-frame >= Int64(3*rate) else { return nil }
-                        let elapsed = anchor.fileFrame + max(0, frame - anchor.nodeFrame)
-                        let fraction = min(1, Double(elapsed) / Double(anchor.duration.frames))
-                        return Int64(exactly: (Double(currentBytes) * fraction).rounded(.down)) ?? currentBytes
-                    }
-                }
-                let (policy, nextIndex) = lock.withLock { (nextPolicy, nextPolicy == .fenced ? nil : anchor.next?.index) }
-                let window = MediaRanges.SuccessorWindow {
-                    guard let cursor = byteCursor() else { return 0 }
-                    let spill = policy == .automatic ? MediaRanges.wifiWindow - (currentBytes - cursor) : 0
-                    return max(MediaRanges.openingPrefix, spill)
-                }
-                let nextInput = requiredInput + 1
-                if let index = nextIndex {
-                    let next = lock.withLock { preparingWindow = window; return tracks[index] }
-                    DispatchQueue.global(qos: .utility).async { [self] in
-                        let opened = open(next, ordinal: index + 1, input: nextInput, speculative: true,
-                                          successorWindow: window) {
-                            while demandAllowed.wait(timeout: .now() + 0.1) == .timedOut {
-                                if self.isCancelled { return false }
+                while !chunk.final {
+                    if let reason = wait(until: scheduled - Int64(8*rate)) { return reason }
+                    if let source, let cursor = lock.withLock({ byteCursorLocked() }) {
+                        if pool.unmeteredWiFi() {
+                            source.extendWindow(from: cursor, to: cursor + min(currentBytes-cursor, MediaRanges.wifiWindow))
+                            let ready = lock.withLock { () -> Preparation? in
+                                guard case .success? = preparation?.result else { return nil }
+                                return preparation
                             }
-                            return !self.isCancelled
+                            if let ready { ready.source?.extendWindow(from: 0, to: ready.window.prefix()) }
+                        } else if let audioReadEnd = decoder.audioReadEnd {
+                            let duration = Double(decoder.frames) / Double(rate)
+                            let through = min(duration, Double(nextFrame) / Double(rate) + 45)
+                            let header = pool.read(source.file, at: 0)
+                            let target = MP3RangeDecoder.seekByte(seconds: through, duration: duration, size: currentBytes, header: header).offset
+                            source.extendMeteredWindow(from: audioReadEnd, through: target)
                         }
-                        prepared.finish(opened.flatMap { incoming, decoder in
-                            decode(decoder, from: 0, seconds: 12).map { (incoming, decoder, $0) }
-                        })
                     }
+                    switch decode(decoder, from: nextFrame, seconds: 4) {
+                    case .failure(let reason): return reason
+                    case .success(let next): chunk = next
+                    }
+                    nextFrame += Int64(chunk.pcm.frameLength)
+                    lock.withLock { anchor.duration = decoder.length }
+                    if let failure = enqueue(chunk) { return failure }
                 }
-                defer {
-                    if !atJoin {
-                        // A foreground decode failure retires its early preparation even if Graph is retrying.
-                        if nextIndex != nil {
-                            _ = drainAudio()
-                            cancel()
+                var finalFailure: PlaybackFailure?
+                var winner: Preparation?
+                var stoppedSince: ContinuousClock.Instant?
+                while winner == nil {
+                    let delay = lock.withLock { () -> Double in
+                        expireIfDue()
+                        if cancelled || output.ended { return 0 }
+                        if output.claimed, let job = preparation, let successor,
+                           case .success(let (_, head))? = job.result {
+                            winner = job
+                            anchor = successor
+                            self.successor = nil
+                            tail = nil
+                            preparation = nil
+                            requiredInput = job.input
+                            cachedStarts.remove(requiredInput)
+                            scheduled += Int64(head.audible.count)
+                            output.publish(end: scheduled, promoting: true)
+                            pinLeases = pinLeases.filter { $0.key == tracks[anchor.index].fileKey }
+                            sources.removeAll { $0 === source }
+                            return 0
                         }
-                        window.releaseAtJoin()
-                    }
-                    if nextIndex != nil {
-                        demandAllowed.signal()
-                        prepared.ready.wait()
-                    }
-                }
-                // For each full track this cursor advances exactly once, including across URL replacement.
-                if !chunk.final {
-                    if case .failure(let reason) = enqueue(chunk.pcm, frames: chunk.audible) { return reason }
-                    repeat {
-                        window.changed.signal()
-                        if let reason = wait(until: scheduled - Int64(8*rate)) { return reason }
-                        if let source, let cursor = byteCursor() {
-                            if pool.unmeteredWiFi() {
-                                source.extendWindow(from: cursor, to: cursor + min(currentBytes-cursor, MediaRanges.wifiWindow))
-                                let prefix = window.prefix()
-                                if prefix > 0, prepared.ready.wait(timeout: .now()) == .success,
-                                   case .success(let (incoming, _, _))? = prepared.result {
-                                    incoming?.extendWindow(from: 0, to: prefix)
+                        let remaining = scheduled - clock
+                        if remaining <= 0, !paused, nextPolicy == .automatic, let job = preparation {
+                            if case .failure(let failure)? = job.result {
+                                // Commit the failure before draining. A mode edit
+                                // during drain cannot offer C in place of failed B.
+                                finalFailure = failure
+                                tail = nil
+                                output.setPaused(true)
+                                if let next = anchor.next {
+                                    anchor = Anchor(cursor: next, next: next.neighbor(1, mode: mode), item: UUID().uuidString,
+                                        advanced: false, nodeFrame: scheduled, fileFrame: 0, duration: .unknown)
                                 }
-                            } else if let audioReadEnd = decoder.audioReadEnd {
-                                let duration = Double(decoder.frames) / Double(rate)
-                                let through = min(duration, Double(nextFrame) / Double(rate) + 45)
-                                let header = pool.read(source.file, at: 0)
-                                let target = MP3RangeDecoder.seekByte(seconds: through, duration: duration, size: currentBytes, header: header).offset
-                                source.extendMeteredWindow(from: audioReadEnd, through: target)
+                                return 0
+                            }
+                            if !job.requested {
+                                job.requested = true
+                                job.demand.signal()
+                                signalChange(false)
                             }
                         }
-                        switch decode(decoder, from: nextFrame, seconds: 4) {
-                        case .failure(let reason): return reason
-                        case .success(let next): chunk = next
-                        }
-                        nextFrame += Int64(chunk.pcm.frameLength)
-                        lock.withLock { anchor.duration = decoder.length }
-                        if !chunk.final, case .failure(let reason) = enqueue(chunk.pcm, frames: chunk.audible) { return reason }
-                    } while !chunk.final
-                }
-                if chunk.audible.isEmpty { guard waitWhilePaused() else { return .cancelled } }
-                guard let nextIndex, policy == .automatic else {
-                    if case .failure(let reason) = enqueue(chunk.pcm, frames: chunk.audible) { return reason }
-                    lock.withLock { drainingFinal = true }
-                    window.changed.signal()
-                    if let failure = drainAudio() { return failure }
-                    // Confirm EOF before cancelling any unused manual Next worker. A run
-                    // superseded during drain cannot report a stop for its replacement.
-                    lock.withLock {
-                        guard !cancelled else { return }
-                        if !paused { recordNaturalEnd() }
-                        if nextIndex != nil { cancelLocked() }
-                        terminal = "ended"
+                        return paused || remaining <= 0 ? 0.25 : min(1, max(0.005, Double(remaining-88)/Double(rate)))
                     }
+                    if delay == 0 { break }
+                    if let failure = checkOutput(&stoppedSince) { return failure }
+                    _ = playbackChanged.wait(timeout: .now() + delay)
+                }
+                guard let job = winner, case .success(let (incomingDecoder, head))? = job.result else {
+                    if isCancelled { return .cancelled }
+                    if let finalFailure { return finalFailure }
+                    if let failure = drainAudio() { return failure }
+                    lock.withLock { cancelLocked() }
                     return nil
                 }
-
-                // The final 88 playable frames suffice for the mix. Start preparing while earlier PCM is audible.
-                let tail = chunk.audible
-                var hold = min(88, tail.count, chunk.playableCount/2)
-                if case .failure(let reason) = enqueue(chunk.pcm, frames: tail.lowerBound..<(tail.upperBound-hold)) { return reason }
-                // Outgoing PCM is queued. Only the successor can now be the cause of an audible network wait.
-                lock.withLock {
-                    requiredInput = nextInput
-                    if !paused && clock >= scheduled && waitingInputs.contains(nextInput) { signalChange(false) }
-                }
-                window.releaseAtJoin()
-                atJoin = true
-                let runwaySeconds = Double(scheduled-clock)/Double(rate)
-                let late = prepared.ready.wait(timeout: .now() + max(0,runwaySeconds-0.1)) == .timedOut
-                if late {
-                    if case .failure(let reason) = enqueue(chunk.pcm, frames: (tail.upperBound-hold)..<tail.upperBound) { return reason }
-                    hold = 0
-                    let remaining = max(0, Double(scheduled-clock)/Double(rate))
-                    if prepared.ready.wait(timeout: .now() + remaining) == .timedOut {
-                        if let failure = wait(until: scheduled) {
-                            // An interrupted output cannot promote this worker. Unblock its I/O before joining it.
-                            cancel()
-                            return failure
-                        }
-                        demandAllowed.signal()
-                        prepared.ready.wait()
-                    }
-                }
-                let (incoming, nextDecoder, ready): (MediaRanges?, MP3RangeDecoder, Chunk)
-                switch prepared.result! {
-                case .success(let next): (incoming, nextDecoder, ready) = next
-                case .failure(let failure):
-                    if case .failure(let reason) = enqueue(chunk.pcm, frames: (tail.upperBound-hold)..<tail.upperBound) { return reason }
-                    successorFailed = true
-                    return failure
-                }
-                if let incoming, incoming.speculative {
-                    incoming.extendWindow(from: 0, to: window.prefix())
-                }
-                var head = ready
-                let possible = (chunk.trimmedEnd || head.trimmedStart) ? min(hold, head.audible.count/2) : 0
-                let mix = possible >= 2 ? possible : 0
-                if case .failure(let reason) = enqueue(chunk.pcm, frames: (tail.upperBound-hold)..<(tail.upperBound-mix)) { return reason }
-                for channel in 0..<Int(head.pcm.format.channelCount) {
-                    for index in 0..<mix {
-                        let gain = Float(index)/Float(mix-1)
-                        let at = head.audible.lowerBound+index
-                        let left = chunk.pcm.floatChannelData![channel][tail.upperBound-mix+index]
-                        let right = head.pcm.floatChannelData![channel]
-                        right[at] = left*(1-gain) + right[at]*gain
-                    }
-                }
-                // A fully prepared short song keeps its outgoing splice available for the following song.
-                let retain = head.final ? min(88,head.audible.count/2) : 0
-                let cut = head.audible.upperBound-retain
-                let boundary: Int64
-                switch enqueue(head.pcm, frames: head.audible.lowerBound..<cut, incoming: (incoming?.file, nextDecoder.length)) {
-                case .failure(let reason): return reason
-                case .success(let frame): boundary = frame
-                }
-                log.notice("ready item=\(nextIndex + 1) prefixFrames=\(cut-head.audible.lowerBound) specBytes=\(incoming?.specBytes ?? 0) overlap=\(mix) boundary=\(boundary)")
-                if let reason = wait(until: boundary + 1) { return reason }
-                lock.withLock {
-                    if let successor {
-                        anchor = successor
-                        self.successor = nil
-                        let promoted = tracks[anchor.index].fileKey
-                        pinLeases = pinLeases.filter { $0.key == promoted }
-                    }
-                }
                 signalChange(false)
-                source?.cancelAndDrain()
-                lock.withLock { sources.removeAll { $0 === source } }
-                ordinal = nextIndex + 1
+                let outgoing = source
+                outgoing?.cancel()
+                ordinal = job.index + 1
                 report("Playing track \(ordinal)")
-                if let incoming {
-                    // The player consumes the runway independently of this lookup and its first new range.
-                    incoming.promote()
-                    if forceRefresh, !head.final {
-                        let recording = lock.withLock { tracks[ordinal-1] }
-                        diagnostics?.record("CDN item=\(ordinal) promotion; renewing media URL forcedAuth=\(forceRefresh)")
-                        if case .failure(let failure) = incoming.renewLocation(using: { resolve(recording, .force, delay: delaySeconds) }) { return failure }
-                    }
-                }
-                source = incoming
-                decoder = nextDecoder
+                source = job.source
+                decoder = incomingDecoder
                 nextFrame = Int64(head.pcm.frameLength)
-                head.audible = cut..<head.audible.upperBound
                 chunk = head
+                source?.promote()
+                lock.withLock {
+                    guard !cancelled else { return }
+                    currentBytes = source?.file.size ?? 0
+                    // The prefix already includes all of a short song. Its last half
+                    // is still available for an outgoing mix, even across callbacks.
+                    if head.final { tail = (min(88, head.playableCount/2), head.trimmedEnd) }
+                    refreshPreparationLocked()
+                }
+                if let outgoing { preparationQueue.async { outgoing.cancelAndDrain() } }
+                if let source, forceRefresh, !head.final {
+                    let recording = lock.withLock { tracks[ordinal-1] }
+                    diagnostics?.record("CDN item=\(ordinal) promotion; renewing media URL forcedAuth=\(forceRefresh)")
+                    if case .failure(let failure) = source.renewLocation(using: { resolve(recording, .force, input: job.input, delay: delaySeconds) }) { return failure }
+                }
             }
         }
         guard let failure = render() else { return nil }
-        // A permanent media error stops at this occurrence, after its already committed music.
-        // Explicit Stop and sign-out cancel this wait immediately.
+        // Preserve all already decoded music on a permanent failure.
         if !isCancelled, let outputFailure = drainAudio() { return outputFailure }
-        if successorFailed {
-            lock.withLock {
-                guard let failedSuccessor = anchor.next else { return }
-                anchor = Anchor(cursor: failedSuccessor, next: failedSuccessor.neighbor(1, mode: mode), item: UUID().uuidString, advanced: false, nodeFrame: scheduled, fileFrame: 0, duration: .unknown)
-                successor = nil
-            }
-        }
         return failure
     }
 
-    /// A decoder can be waiting in the background while several seconds of PCM are still audible.
+
     private func setInputWaiting(_ input: Int, _ waiting: Bool) {
         lock.withLock {
+            guard ownsLocked(input) else { return }
             if waiting { waitingInputs.insert(input) } else { waitingInputs.remove(input) }
-            if requiredInput == input && !cancelled && !paused && (!started || clock >= scheduled) { signalChange(false) }
+            if (requiredInput == input || (tail != nil && nextPolicy == .automatic)) && !paused && (!started || clock >= scheduled) { signalChange(false) }
         }
     }
 
@@ -1784,7 +1797,7 @@ private final class PlaybackRun: @unchecked Sendable {
                 }
                 if let file {
                     return file.decoder(fallback: hint).map { decoder in
-                        lock.withLock { pinLeases[track.fileKey] = file }
+                        lock.withLock { if ownsLocked(input) { pinLeases[track.fileKey] = file } }
                         return (nil, decoder)
                     }
                 }
@@ -1801,7 +1814,7 @@ private final class PlaybackRun: @unchecked Sendable {
         do {
             if coldLookup { setWaiting(true) }
             defer { if coldLookup { setWaiting(false) } }
-            switch resolve(track, .reuse(admitted)) {
+            switch resolve(track, .reuse(admitted), input: input) {
             case .failure(let reason): return .failure(reason)
             case .success(let location): media = location
             }
@@ -1809,10 +1822,10 @@ private final class PlaybackRun: @unchecked Sendable {
         if media.size == 0 { return .failure(.unreadable) }
         if let successorWindow {
             while successorWindow.early && successorWindow.prefix() == 0 {
-                if isCancelled { return .failure(.cancelled) }
+                if !owns(input) { return .failure(.cancelled) }
                 successorWindow.changed.wait()
             }
-            if isCancelled { return .failure(.cancelled) }
+            if !owns(input) { return .failure(.cancelled) }
         }
         if let admitted, admitted.etag != media.etag || admitted.size != media.size {
             return .failure(.failed("Recording changed during playback"))
@@ -1820,14 +1833,15 @@ private final class PlaybackRun: @unchecked Sendable {
         guard let source = MediaRanges(media, drive: track.driveId, item: track.itemId, pool: pool, budget: budget, occurrence: ordinal, speculative: speculative, successorWindow: successorWindow, signalDebug: { [signalChange] in signalChange(true) }, trace: { [log] entry in
             log.info("range item=\(ordinal) \(entry, privacy: .public)")
         }, diagnostic: { [diagnostics] event in diagnostics?.record("CDN item=\(ordinal) \(event)") }, awaitDemand: awaitDemand,
-            renew: { [unowned self] rejected in self.resolve(track, .replace(rejected)) }) else {
+            renew: { [unowned self] rejected in self.resolve(track, .replace(rejected), input: input) }) else {
             return .failure(.failed("Invalid media metadata"))
         }
         source.onDecoderWait = setWaiting
         let failure: PlaybackFailure? = lock.withLock {
-            if cancelled { return .cancelled }
+            if !ownsLocked(input) { return .cancelled }
             guard !media.accessDenied else { return .failed("OneDrive denied access to this recording") }
             sources.append(source)
+            if preparation?.input == input { preparation?.source = source }
             return nil
         }
         if let failure { return .failure(failure) }
@@ -1845,7 +1859,7 @@ private final class PlaybackRun: @unchecked Sendable {
         // the estimated offset cannot prove the target is cold. Favor the time display.
         let warm = exact ? pool.firstGap(source.file, in: base..<(base+1)) == nil
                          : pool.hasCachedAudio(drive: track.driveId, item: track.itemId)
-        if warm { lock.withLock { _ = cachedStarts.insert(input) } }
+        if warm { lock.withLock { if ownsLocked(input) { cachedStarts.insert(input) } } }
         // Only a continuation whose admitted version matched above can inherit a proven duration.
         let knownLength = admitted == nil ? .unknown : lock.withLock { anchor.duration }
         return MP3RangeDecoder.open(bytes: media.size, knownLength: knownLength, typeHint: hint,

@@ -932,3 +932,183 @@ extension PlaybackTests {
         try await player.stopAndDrain()
     }
 }
+
+#if DEBUG
+extension PlaybackTests {
+    /// All five changes, including an already prepared join and both timer policies,
+    /// must leave the decoder on the same graph. An item ID alone survives a seek.
+    func testCycleModesDuringPlayback() async throws {
+        let (player, tracks) = try liveQueue()
+        defer { player.stop() }
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, initialMode: .one).get()
+        let first = try await waitFor(player) { ($0["position"] as? Double ?? 0) > 0.1 }
+        let item = try XCTUnwrap(first["item"] as? String)
+        let graph = try XCTUnwrap(player.engineForTesting)
+        for setting in ["30m", "end-of-track"] {
+            try player.changeTimer(setting)
+            for mode in QueueMode.allCases {
+                XCTAssertTrue(try player.apply("cycleMode", item: item, seconds: nil))
+                let sample = player.snapshot
+                XCTAssertEqual(sample["mode"] as? String, mode.following.rawValue)
+                XCTAssertEqual(sample["item"] as? String, item)
+                XCTAssertEqual(sample["state"] as? String, "playing")
+                XCTAssertTrue(graph === player.engineForTesting)
+            }
+        }
+        let ended = try await waitFor(player) { $0["state"] as? String == "ended" }
+        XCTAssertEqual(ended["item"] as? String, item)
+        XCTAssertEqual(ended["naturalStopID"] as? Int, 1)
+        XCTAssertTrue(try player.apply("next", item: item, seconds: nil))
+        _ = try await waitFor(player) { $0["key"] as? String == "B" && $0["state"] as? String == "playing" }
+    }
+
+    /// With a held network lookup, the listener can still stop at A's end.
+    /// Neither the worker nor its eventual failure owns the new mode.
+    func testWithdrawWaitingSuccessor() async throws {
+        let hold = HeldSDK()
+        let held = expectation(description: "B waiting on metadata")
+        let pool = MediaPool()
+        let bytes = try Data(contentsOf: XCTUnwrap(Bundle(for: Self.self).url(forResource: "AudibleTail", withExtension: "mp3")))
+        let media = MediaLocation(url: URL(string: "https://audio.test/a")!, etag: "v1", size: Int64(bytes.count))
+        pool.store(bytes, for: .init(drive: "d", item: "A", version: "v1", size: media.size), at: 0)
+        let player = NativePlayback(pool: pool) { _, item, _, _ in
+            if item == "A" { return .success(media) }
+            await hold.hold(held)
+            return .failure(.missingRecording)
+        }
+        defer { player.stop() }
+        let tracks = ["A","B"].map { IndexedTrack(driveId: "d", itemId: $0, path: [$0], key: $0) }
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, initialMode: .shuffle).get()
+        await fulfillment(of: [held], timeout: 3)
+        let waiting = try await waitFor(player) { $0["state"] as? String == "buffering" && ($0["position"] as? Double ?? 0) > 1 }
+        let item = try XCTUnwrap(waiting["item"] as? String)
+        XCTAssertTrue(try player.apply("cycleMode", item: item, seconds: nil))
+        let ended = try await waitFor(player) { $0["state"] as? String == "ended" }
+        await hold.release()
+        XCTAssertEqual(ended["item"] as? String, item)
+        XCTAssertEqual(ended["mode"] as? String, "one")
+        XCTAssertEqual(ended["naturalStopID"] as? Int, 1)
+        try await player.stopAndDrain()
+    }
+
+    func testChangeModeDuringFence() async throws {
+        let (player, tracks) = try liveQueue()
+        defer { player.stop() }
+        for mode in [QueueMode.one, .shuffle] {
+            _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, initialMode: mode).get()
+            let a = try await waitFor(player) { $0["state"] as? String == "playing" }
+            let session = try XCTUnwrap(a["session"] as? String)
+            player.fence(session: session, revision: 1)
+            XCTAssertTrue(try player.apply("cycleMode", item: XCTUnwrap(a["item"] as? String), seconds: nil))
+            let ended = try await waitFor(player) { $0["state"] as? String == "ended" }
+            let count = try XCTUnwrap(ended["naturalStopID"] as? Int)
+            player.revise(session: session, revision: 1, folder: [], tracks: tracks)
+            if mode == .one {
+                _ = try await waitFor(player) { $0["key"] as? String == "B" && $0["state"] as? String == "playing" }
+            } else {
+                XCTAssertEqual(player.snapshot["state"] as? String, "ended")
+                XCTAssertEqual(player.snapshot["naturalStopID"] as? Int, count + 1)
+            }
+        }
+    }
+
+    /// Compare the entire audible interval of A, from first attack through the
+    /// unmodified tail. The second pass starts with a prepared automatic B.
+    func testModeCyclePreservesRecordedAudioThroughDrain() async throws {
+        let capture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
+        defer { try? FileManager.default.removeItem(at: capture) }
+        let bytes = try Data(contentsOf: XCTUnwrap(Bundle(for: Self.self).url(forResource: "AudibleTail", withExtension: "mp3")))
+        let media = MediaLocation(url: URL(string: "https://audio.test/tone")!, etag: "v", size: Int64(bytes.count))
+        let pool = MediaPool()
+        let tracks = ["A", "B"].map { IndexedTrack(driveId: "d", itemId: $0, path: [$0], key: $0) }
+        for t in tracks { pool.store(bytes, for: .init(drive: "d", item: t.itemId, version: "v", size: media.size), at: 0) }
+        let player = NativePlayback(captureURL: capture, pool: pool) { _, _, _, _ in .success(media) }
+        defer { player.stop() }
+        func take(edit: Bool) async throws -> [Float] {
+            _ = try player.start(tracks: edit ? tracks : [tracks[0]], delaySeconds: 0, nearEnd: true,
+                                 forceRefresh: false, initialMode: .all).get()
+            let started = try await waitFor(player) { ($0["position"] as? Double ?? 0) >= 0.15 }
+            let graph = try XCTUnwrap(player.engineForTesting)
+            let item = try XCTUnwrap(started["item"] as? String)
+            if edit {
+                for step in 1...8 {
+                    _ = try await waitFor(player) { ($0["position"] as? Double ?? 0) >= Double(step) * 0.21 }
+                    XCTAssertTrue(try player.apply("cycleMode", item: item, seconds: nil))
+                    XCTAssertTrue(graph === player.engineForTesting)
+                }
+                XCTAssertEqual(player.snapshot["mode"] as? String, "one")
+            }
+            let ended = try await waitFor(player) { $0["state"] as? String == "ended" }
+            XCTAssertEqual(ended["item"] as? String, item)
+            let session = try XCTUnwrap(ended["session"] as? String)
+            player.fence(session: session, revision: 1)
+            if edit { XCTAssertTrue(try player.apply("cycleMode", item: item, seconds: nil)) }
+            player.revise(session: session, revision: 1, folder: [], tracks: tracks)
+            XCTAssertEqual(player.snapshot["state"] as? String, "ended")
+            XCTAssertEqual(player.snapshot["naturalStopID"] as? Int, ended["naturalStopID"] as? Int)
+            let limit = ContinuousClock.now + .seconds(5)
+            while graph.isRunning && .now < limit { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(graph.isRunning)
+            // stopAndDrain removes the capture. Read only after the tap has detached.
+            let file = try AVAudioFile(forReading: capture)
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: UInt32(file.length)))
+            try file.read(into: pcm)
+            let samples = UnsafeBufferPointer(start: try XCTUnwrap(pcm.floatChannelData)[0], count: Int(pcm.frameLength))
+            let start = try XCTUnwrap(samples.firstIndex { abs($0) > 0.0002 })
+            let end = try XCTUnwrap(samples.lastIndex { abs($0) > 0.0002 })
+            return Array(samples[start...end])
+        }
+        let reference = try await take(edit: false)
+        let changed = try await take(edit: true)
+        XCTAssertGreaterThan(reference.count, 88000)
+        XCTAssertEqual(changed.count, reference.count)
+        XCTAssertTrue(changed.elementsEqual(reference))
+        print("Mode cycle compared \(changed.count) frames through the original tail")
+    }
+
+    /// At a deferred end there may be no live output graph. Replacing the old
+    /// timer still must not reauthorize advancement after expiry or disconnect.
+    func testDeferredEndCannotRegainPermissionOnModeChange() async throws {
+        for event in ["expire", "disconnect", "pause"] {
+            let (player, tracks) = try liveQueue(timer: .milliseconds(350))
+            defer { player.stop() }
+            _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, initialMode: .one).get()
+            let first = try await waitFor(player) { $0["state"] as? String == "playing" }
+            let session = try XCTUnwrap(first["session"] as? String)
+            let item = try XCTUnwrap(first["item"] as? String)
+            player.fence(session: session, revision: 1)
+            _ = try await waitFor(player) { $0["state"] as? String == "ended" }
+            XCTAssertTrue(try player.apply("cycleMode", item: item, seconds: nil))
+            switch event {
+            case "expire": try await Task.sleep(for: .milliseconds(400))
+            case "disconnect": player.handleOutputChange(.routeDisconnected)
+            default: XCTAssertTrue(try player.applyRemote("pause"))
+            }
+            XCTAssertTrue(try player.apply("cycleMode", item: item, seconds: nil))
+            player.revise(session: session, revision: 1, folder: [], tracks: tracks)
+            XCTAssertEqual(player.snapshot["state"] as? String, "ended", event)
+            XCTAssertEqual(player.snapshot["naturalStopID"] as? Int, 1, event)
+        }
+    }
+
+    func testFencedEndTimerStartsAndInterruptionCannotExtendIt() async throws {
+        let (player, tracks) = try liveQueue(timer: .milliseconds(600))
+        defer { player.stop() }
+        _ = try player.start(tracks: tracks, delaySeconds: 0, nearEnd: false, forceRefresh: false, initialMode: .one).get()
+        let first = try await waitFor(player) { $0["state"] as? String == "playing" }
+        let session = try XCTUnwrap(first["session"] as? String)
+        player.fence(session: session, revision: 1)
+        _ = try await waitFor(player) { $0["state"] as? String == "ended" }
+        XCTAssertTrue(try player.apply("cycleMode", item: XCTUnwrap(first["item"] as? String), seconds: nil))
+        player.revise(session: session, revision: 1, folder: [], tracks: tracks)
+        let second = try await waitFor(player) { $0["key"] as? String == "B" && $0["state"] as? String == "playing" }
+        let item = try XCTUnwrap(second["item"] as? String)
+        player.handleOutputChange(.interruption(mayResume: true))
+        for _ in QueueMode.allCases { XCTAssertTrue(try player.apply("cycleMode", item: item, seconds: nil)) }
+        try await Task.sleep(for: .milliseconds(650))
+        try player.finishInterruption(shouldResume: true)
+        XCTAssertEqual(player.snapshot["state"] as? String, "paused")
+        XCTAssertEqual(player.snapshot["naturalStopID"] as? Int, 0)
+    }
+}
+#endif
